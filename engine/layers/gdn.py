@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 from engine.config import ModelConfig
 from engine import kernels
-from engine.kernels import gated_rms_norm
+from engine.kernels import causal_conv1d_step, gated_rms_norm
 from engine.layers.linear import dense
 from engine.layers.mamba2 import _depthwise_conv1d
 from engine.layers.norm import rms_norm
@@ -287,16 +287,25 @@ def gated_delta_net(
         assert cache is not None
         previous = cache.conv_states[layer]
         assert previous is not None
-        joined = torch.cat((previous, mixed.transpose(1, 2)), dim=-1)
-        mixed_out = F.conv1d(
-            joined,
-            conv_w,
-            bias=None,
-            padding=0,
-            groups=joined.shape[1],
-        )[..., -s:]
-        cache.update_conv_prefill(layer, joined[..., -kernel:].contiguous())
-        mixed_out = F.silu(mixed_out.transpose(1, 2))
+        fused_conv = (
+            causal_conv1d_step(mixed[:, 0, :], previous, conv_w, None, apply_silu=True)
+            if s == 1
+            else None
+        )
+        if fused_conv is not None:
+            cache.mark_mamba_ready(layer)
+            mixed_out = fused_conv[:, None, :]
+        else:
+            joined = torch.cat((previous, mixed.transpose(1, 2)), dim=-1)
+            mixed_out = F.conv1d(
+                joined,
+                conv_w,
+                bias=None,
+                padding=0,
+                groups=joined.shape[1],
+            )[..., -s:]
+            cache.update_conv_prefill(layer, joined[..., -kernel:].contiguous())
+            mixed_out = F.silu(mixed_out.transpose(1, 2))
     else:
         if cache is not None and cache.conv_states[layer] is not None:
             mixed_t = mixed.transpose(1, 2)

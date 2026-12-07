@@ -82,7 +82,9 @@ def load_extension():
     )
     build = _extension_dir() / "_build"
     build.mkdir(parents=True, exist_ok=True)
-    extra_cflags = ["-O3", "-std=c++17"]
+    # Let PyTorch supply the C++ standard flag (-std=c++17 on <=2.13, -std=c++20
+    # on >=2.14); forcing -std=c++17 here overrides PyTorch's -std=c++20 and breaks builds.
+    extra_cflags = ["-O3"]
     extra_cuda_cflags: list[str] = []
     cuda_available = False
     try:
@@ -388,6 +390,64 @@ def _watch_stack(weight: torch.Tensor, key: tuple[int, ...]) -> None:
     _STACK_REFS[watched] = weakref.ref(weight, _gone)
 
 
+def _stack_quant_weights(
+    x: torch.Tensor,
+    weights: list,
+    biases: list[torch.Tensor | None],
+) -> list[torch.Tensor] | None:
+    """Fuse several QuantWeight projections sharing ``x`` into one qgemv launch."""
+    from engine.qweight import QuantWeight, concat_quant_weights, fused_qlinear
+
+    if not all(isinstance(w, QuantWeight) for w in weights):
+        return None
+    first = weights[0]
+    k = first.in_features
+    if x.numel() != k or k % 64 != 0 or x.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    for w, bias in zip(weights, biases):
+        if (
+            w.kind != first.kind
+            or w.in_features != k
+            or w.group_size != first.group_size
+            or w.compute_dtype != first.compute_dtype
+            or not w.is_cuda
+        ):
+            return None
+        if bias is not None and (
+            bias.dtype != x.dtype or bias.numel() != w.out_features or not bias.is_cuda
+        ):
+            return None
+    global _STACKED_BYTES
+    key = tuple(id(w) for w in weights)
+    cached = _STACKED.get(key)
+    if cached is None:
+        nbytes = sum(w.stored_bytes() for w in weights)
+        if _STACKED_BYTES + nbytes > _STACKED_LIMIT:
+            return None
+        stacked_w = concat_quant_weights(list(weights))
+        if any(bias is not None for bias in biases):
+            parts = [
+                bias
+                if bias is not None
+                else torch.zeros(w.out_features, device=x.device, dtype=x.dtype)
+                for w, bias in zip(weights, biases)
+            ]
+            stacked_b: torch.Tensor | None = torch.cat(parts, dim=0)
+            nbytes += stacked_b.numel() * stacked_b.element_size()
+        else:
+            stacked_b = None
+        _STACKED[key] = (stacked_w, stacked_b, nbytes)  # type: ignore[assignment]
+        _STACKED_BYTES += nbytes
+        _watch_stack(weights[0], key)
+        cached = _STACKED[key]
+    flat = fused_qlinear(x, cached[0])  # type: ignore[arg-type]
+    if flat is None:
+        return None
+    if cached[1] is not None:
+        flat = flat + cached[1]
+    return list(flat.split([int(w.out_features) for w in weights], dim=-1))
+
+
 def gemv_stack(
     x: torch.Tensor,
     weights: list[torch.Tensor],
@@ -395,17 +455,18 @@ def gemv_stack(
 ) -> list[torch.Tensor] | None:
     """One GEMV for several projections that share ``x``. None falls back.
 
-    At most four matrices, all ``[N_i, K]`` with the same ``K`` as ``x``. The
-    first call concatenates them; later calls reuse that matrix. The copy is
-    capped at a gigabyte so a large checkpoint does not keep two of itself.
+    At most four matrices, all ``[N_i, K]`` with the same ``K`` as ``x`` (either
+    dense BF16/FP16 tensors or compatible ``QuantWeight``s). The first call
+    concatenates them; later calls reuse that matrix. The copy is capped at a
+    gigabyte so a large checkpoint does not keep two of itself.
     """
     ops = _ops()
     if ops is None or not x.is_cuda or not weights or len(weights) > 4:
         return None
-    if not all(type(weight) is torch.Tensor for weight in weights):
-        return None
     if len(biases) != len(weights):
         return None
+    if not all(type(weight) is torch.Tensor for weight in weights):
+        return _stack_quant_weights(x, weights, biases)
     k = weights[0].shape[-1]
     if x.numel() != k or x.dtype not in (torch.bfloat16, torch.float16):
         return None
@@ -578,20 +639,55 @@ def mamba2_scan(
         return None
     if x.dtype != b_mat.dtype or x.dtype != c_mat.dtype or x.dtype != dt_raw.dtype:
         return None
+    allowed = (torch.float32, torch.bfloat16, torch.float16)
+    if dt_bias.dtype not in allowed or a_log.dtype not in allowed or d_skip.dtype not in allowed:
+        return None
     try:
         return ops.mamba2_scan(
             x,
             dt_raw,
-            dt_bias.float(),
-            a_log.float(),
+            dt_bias,
+            a_log,
             b_mat,
             c_mat,
-            d_skip.float(),
+            d_skip,
             state,
             bool(has_state),
             float(dt_lo),
             float(dt_hi),
         )
+    except Exception:
+        return None
+
+
+def causal_conv1d_step(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    apply_silu: bool = True,
+) -> torch.Tensor | None:
+    """Fused single-token depthwise conv1d state shift + FIR + optional bias/SiLU.
+
+    ``x`` is ``[B, C]`` and ``conv_state`` is ``[B, C, K]`` updated in place
+    (graph-safe). Returns ``[B, C]``, or None when the op does not apply.
+    """
+    ops = _ops()
+    if ops is None or x.dim() != 2 or conv_state.dim() != 3:
+        return None
+    if x.device.type not in ("cuda", "cpu") or conv_state.device != x.device:
+        return None
+    if not conv_state.is_contiguous():
+        return None
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None
+    if conv_state.dtype != x.dtype or weight.dtype != x.dtype:
+        return None
+    if bias is not None and bias.dtype != x.dtype:
+        return None
+    try:
+        return ops.causal_conv1d_step(x, conv_state, weight, bias, bool(apply_silu))
     except Exception:
         return None
 

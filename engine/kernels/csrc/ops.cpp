@@ -118,6 +118,12 @@ at::Tensor mamba2_scan_cuda(
     bool has_state,
     double dt_lo,
     double dt_hi);
+at::Tensor causal_conv1d_step_cuda(
+    const at::Tensor& x,
+    at::Tensor conv_state,
+    const at::Tensor& weight,
+    const c10::optional<at::Tensor>& bias,
+    bool apply_silu);
 
 // The registered op takes a dtype code because torch.ScalarType is not a
 // schema type; 0 = bfloat16, 1 = float16.
@@ -438,6 +444,29 @@ at::Tensor mamba2_scan_cpu(
   return y.to(x.scalar_type());
 }
 
+at::Tensor causal_conv1d_step_cpu(
+    const at::Tensor& x,
+    at::Tensor conv_state,
+    const at::Tensor& weight,
+    const c10::optional<at::Tensor>& bias,
+    bool apply_silu) {
+  TORCH_CHECK(x.dim() == 2 && conv_state.dim() == 3, "causal_conv1d_step shape");
+  const int64_t channels = x.size(1);
+  const int64_t kernel_size = conv_state.size(2);
+  auto rolled = conv_state.roll(-1, -1);
+  rolled.select(-1, kernel_size - 1).copy_(x);
+  conv_state.copy_(rolled);
+  auto w = weight.contiguous().view({channels, kernel_size}).to(at::kFloat);
+  auto acc = (conv_state.to(at::kFloat) * w.unsqueeze(0)).sum(-1);
+  if (bias.has_value() && bias->defined()) {
+    acc = acc + bias->contiguous().view({1, channels}).to(at::kFloat);
+  }
+  if (apply_silu) {
+    acc = at::silu(acc);
+  }
+  return acc.to(x.scalar_type());
+}
+
 // Reference gated delta step, straight off the recurrence in the paper.
 // ``state`` is updated in place, as in the kernel.
 at::Tensor gdn_decode_cpu(
@@ -557,6 +586,9 @@ TORCH_LIBRARY(infer, m) {
       "Tensor c, Tensor d, Tensor(a!) state, bool has_state, float dt_lo, "
       "float dt_hi) -> Tensor");
   m.def(
+      "causal_conv1d_step(Tensor x, Tensor(a!) conv_state, Tensor weight, "
+      "Tensor? bias, bool apply_silu) -> Tensor");
+  m.def(
       "attn_decode(Tensor q, Tensor k, Tensor v, Tensor? kv_mask, Tensor? sinks, "
       "float scale, int window, float softcap) -> Tensor");
   m.def(
@@ -579,6 +611,7 @@ TORCH_LIBRARY_IMPL(infer, CPU, m) {
   m.impl("moe_combine", TORCH_FN(infer::moe_combine_cpu));
   m.impl("qmoe_gemv", TORCH_FN(infer::qmoe_gemv_cpu));
   m.impl("mamba2_scan", TORCH_FN(infer::mamba2_scan_cpu));
+  m.impl("causal_conv1d_step", TORCH_FN(infer::causal_conv1d_step_cpu));
   m.impl("attn_decode", TORCH_FN(infer::attn_decode_cpu));
   m.impl("gdn_decode", TORCH_FN(infer::gdn_decode_cpu));
 }
@@ -599,6 +632,7 @@ TORCH_LIBRARY_IMPL(infer, CUDA, m) {
   m.impl("moe_combine", TORCH_FN(infer::moe_combine_cuda));
   m.impl("qmoe_gemv", TORCH_FN(infer::qmoe_gemv_cuda));
   m.impl("mamba2_scan", TORCH_FN(infer::mamba2_scan_cuda));
+  m.impl("causal_conv1d_step", TORCH_FN(infer::causal_conv1d_step_cuda));
   m.impl("attn_decode", TORCH_FN(infer::attn_decode_cuda));
   m.impl("gdn_decode", TORCH_FN(infer::gdn_decode_cuda));
 }

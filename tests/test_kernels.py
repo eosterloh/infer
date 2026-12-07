@@ -1253,3 +1253,109 @@ def test_moe_combine_keeps_the_routers_precision() -> None:
         f"combine rounded the router's weights: {near:.2e} from the fp32 answer, "
         f"{far:.2e} from the BF16 one"
     )
+
+
+# --- fused single-step causal conv1d ---------------------------------
+
+
+@compiled_only
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("with_bias", [True, False])
+@pytest.mark.parametrize("apply_silu", [True, False])
+def test_causal_conv1d_step_matches_conv1d_sequence(
+    dtype: torch.dtype, with_bias: bool, apply_silu: bool
+) -> None:
+    """Chained single-step conv updates must match full causal F.conv1d + final state."""
+    from engine.kernels import causal_conv1d_step
+
+    torch.manual_seed(51)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    b, seq, c, k = 2, 7, 192, 4
+    x_seq = torch.randn(b, seq, c, device=device, dtype=dtype)
+    w = torch.randn(c, 1, k, device=device, dtype=dtype) * 0.2
+    bias = torch.randn(c, device=device, dtype=dtype) * 0.1 if with_bias else None
+
+    state = torch.zeros(b, c, k, device=device, dtype=dtype)
+    steps = []
+    for t in range(seq):
+        y = causal_conv1d_step(x_seq[:, t], state, w, bias, apply_silu=apply_silu)
+        assert y is not None
+        steps.append(y)
+    got = torch.stack(steps, dim=1)
+
+    want_f = torch.nn.functional.conv1d(
+        x_seq.float().transpose(1, 2),
+        w.float(),
+        bias=None if bias is None else bias.float(),
+        padding=k - 1,
+        groups=c,
+    )[..., :seq].transpose(1, 2)
+    if apply_silu:
+        want_f = torch.nn.functional.silu(want_f)
+    want_state = x_seq[:, -k:].transpose(1, 2).contiguous()
+
+    torch.testing.assert_close(state, want_state, atol=0, rtol=0)
+    if dtype == torch.float32:
+        torch.testing.assert_close(got, want_f, atol=1e-5, rtol=1e-5)
+    else:
+        assert_no_worse_than_python(got, want_f.to(dtype), want_f)
+
+
+@compiled_only
+def test_mamba2_scan_accepts_bf16_head_params() -> None:
+    """Passing BF16 A_log/dt_bias/D directly avoids per-token cast launches."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    args = _scan_inputs(4, torch.bfloat16, device, heads=8, head_dim=64, n=128, groups=2)
+    args["dt_bias"] = args["dt_bias"].to(torch.bfloat16)
+    args["a_log"] = args["a_log"].to(torch.bfloat16)
+    args["d_skip"] = args["d_skip"].to(torch.bfloat16)
+    state = torch.randn(1, 8, 64, 128, device=device, dtype=torch.float32)
+    want_y, want_state = _reference_scan(state=state, has_state=True, dt_lo=0.0, dt_hi=100.0, **args)
+    got_state = state.clone()
+    got = _scan_op(got_state, True, **args)
+    assert_no_worse_than_python(got, want_y.to(torch.bfloat16), want_y)
+    torch.testing.assert_close(got_state, want_state, atol=2e-3, rtol=2e-3)
+
+
+@compiled_only
+@pytest.mark.parametrize("group,groups,gate_first", [(512, 8, True), (128, 4, False)])
+def test_gated_rms_norm_vectorized_nemotron_and_gdn_shapes(
+    group: int, groups: int, gate_first: bool
+) -> None:
+    """Exercises the vectorized single-pass gated_rms_norm kernel on Nano & GDN shapes."""
+    from engine.kernels import gated_rms_norm, python_gated_rms_norm
+
+    torch.manual_seed(52)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.randn(1, 4, group * groups, device=device, dtype=torch.bfloat16)
+    gate = torch.randn_like(x)
+    w = torch.randn(group * groups if gate_first else group, device=device, dtype=torch.bfloat16)
+    got = gated_rms_norm(x, gate, w, 1e-5, group, gate_first=gate_first)
+    python = python_gated_rms_norm(x, gate, w, 1e-5, group, gate_first=gate_first)
+    exact = python_gated_rms_norm(
+        x.float(), gate.float(), w.float(), 1e-5, group, gate_first=gate_first
+    )
+    assert_no_worse_than_python(got, python, exact)
+
+
+@compiled_only
+@cuda_only
+@pytest.mark.parametrize("kind", ["nvfp4", "fp8"])
+def test_cuda_gemv_stack_quantweight_matches_separate_projections(kind: str) -> None:
+    """Q/K/V QuantWeights with unequal output rows fuse into one qgemv launch."""
+    from engine.kernels import gemv_stack
+    from engine.qweight import qlinear, quantize
+
+    torch.manual_seed(53)
+    k, ns = 256, (128, 64, 64)
+    x = torch.randn(1, 1, k, device="cuda", dtype=torch.bfloat16)
+    qws = [
+        quantize(torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05, kind)
+        for n in ns
+    ]
+    biases = [torch.randn(n, device="cuda", dtype=torch.bfloat16) for n in ns]
+    got = gemv_stack(x, qws, biases)
+    assert got is not None
+    for part, qw, bias in zip(got, qws, biases):
+        want = qlinear(x, qw, bias)
+        torch.testing.assert_close(part.float(), want.float(), atol=2e-2, rtol=2e-2)

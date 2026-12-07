@@ -11,14 +11,82 @@
 namespace infer {
 namespace {
 
-template <typename scalar_t>
-__global__ void moe_gemv_kernel(
-    const scalar_t* __restrict__ x,        // [T, K]
-    const scalar_t* __restrict__ w,        // [E, N, K]
+template <typename scalar_t, int UNROLL>
+__global__ void moe_gemv_vec_kernel(
+    const scalar_t* __restrict__ x,          // [T, K]
+    const scalar_t* __restrict__ w,          // [E, N, K]
     const int32_t* __restrict__ row_expert,  // [M]
     const int32_t* __restrict__ row_input,   // [M] or null for identity
-    const scalar_t* __restrict__ bias,     // [E, N] or null
-    scalar_t* __restrict__ out,            // [M, N]
+    const scalar_t* __restrict__ bias,       // [E, N] or null
+    scalar_t* __restrict__ out,              // [M, N]
+    int m_rows,
+    int n_cols,
+    int k_dim) {
+  const int warps = blockDim.x >> 5;
+  const int lane = threadIdx.x & (kWarpSize - 1);
+  const int col = blockIdx.x * warps + (threadIdx.x >> 5);
+  const int row = blockIdx.y;
+  if (col >= n_cols || row >= m_rows) {
+    return;
+  }
+
+  const int expert = row_expert[row];
+  const int token = row_input ? row_input[row] : row;
+  const scalar_t* xr = x + static_cast<int64_t>(token) * k_dim;
+  const scalar_t* wr =
+      w + (static_cast<int64_t>(expert) * n_cols + col) * k_dim;
+
+  constexpr int kVec = 16 / sizeof(scalar_t);
+  using V = Vec<scalar_t, kVec>;
+  const int64_t vectors = k_dim / kVec;
+  const V* __restrict__ xv = reinterpret_cast<const V*>(xr);
+  const V* __restrict__ wv = reinterpret_cast<const V*>(wr);
+
+  float acc = 0.0f;
+  int64_t i = lane;
+  const int64_t step = kWarpSize * UNROLL;
+  for (; i + kWarpSize * (UNROLL - 1) < vectors; i += step) {
+    V ar[UNROLL];
+    V br[UNROLL];
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      ar[u] = xv[i + u * kWarpSize];
+      br[u] = wv[i + u * kWarpSize];
+    }
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        acc = fmaf(static_cast<float>(ar[u].v[j]), static_cast<float>(br[u].v[j]), acc);
+      }
+    }
+  }
+  for (; i < vectors; i += kWarpSize) {
+    const V a = xv[i];
+    const V b = wv[i];
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      acc = fmaf(static_cast<float>(a.v[j]), static_cast<float>(b.v[j]), acc);
+    }
+  }
+
+  acc = warp_reduce_sum(acc);
+  if (lane == 0) {
+    if (bias) {
+      acc += static_cast<float>(bias[static_cast<int64_t>(expert) * n_cols + col]);
+    }
+    out[static_cast<int64_t>(row) * n_cols + col] = static_cast<scalar_t>(acc);
+  }
+}
+
+template <typename scalar_t>
+__global__ void moe_gemv_scalar_kernel(
+    const scalar_t* __restrict__ x,          // [T, K]
+    const scalar_t* __restrict__ w,          // [E, N, K]
+    const int32_t* __restrict__ row_expert,  // [M]
+    const int32_t* __restrict__ row_input,   // [M] or null for identity
+    const scalar_t* __restrict__ bias,       // [E, N] or null
+    scalar_t* __restrict__ out,              // [M, N]
     int m_rows,
     int n_cols,
     int k_dim) {
@@ -37,31 +105,53 @@ __global__ void moe_gemv_kernel(
       w + (static_cast<int64_t>(expert) * n_cols + col) * k_dim;
 
   float acc = 0.0f;
-  constexpr int kVec = 16 / sizeof(scalar_t);
-  const int64_t vectors = k_dim / kVec;
-  if (k_dim % kVec == 0) {
-    const auto* xv = reinterpret_cast<const Vec<scalar_t, kVec>*>(xr);
-    const auto* wv = reinterpret_cast<const Vec<scalar_t, kVec>*>(wr);
-    for (int64_t i = lane; i < vectors; i += kWarpSize) {
-      const Vec<scalar_t, kVec> a = xv[i];
-      const Vec<scalar_t, kVec> b = wv[i];
-#pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        acc += static_cast<float>(a.v[j]) * static_cast<float>(b.v[j]);
-      }
-    }
-  } else {
-    for (int i = lane; i < k_dim; i += kWarpSize) {
-      acc += static_cast<float>(xr[i]) * static_cast<float>(wr[i]);
-    }
+  for (int i = lane; i < k_dim; i += kWarpSize) {
+    acc = fmaf(static_cast<float>(xr[i]), static_cast<float>(wr[i]), acc);
   }
-
   acc = warp_reduce_sum(acc);
   if (lane == 0) {
     if (bias) {
       acc += static_cast<float>(bias[static_cast<int64_t>(expert) * n_cols + col]);
     }
     out[static_cast<int64_t>(row) * n_cols + col] = static_cast<scalar_t>(acc);
+  }
+}
+
+template <typename scalar_t>
+static void launch_moe_gemv(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const int32_t* row_expert,
+    const int32_t* row_input,
+    const scalar_t* bias,
+    scalar_t* out,
+    int m_rows,
+    int n_cols,
+    int k_dim,
+    dim3 blocks,
+    int threads,
+    cudaStream_t stream) {
+  constexpr int kVec = 16 / sizeof(scalar_t);
+  const bool use_vec = vectorizable(x, k_dim, kVec) && vectorizable(w, k_dim, kVec);
+  if (!use_vec) {
+    moe_gemv_scalar_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
+        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert, row_input, bias, out,
+        m_rows, n_cols, k_dim);
+    return;
+  }
+  const int vectors = k_dim / kVec;
+  if (vectors >= 4 * kWarpSize) {
+    moe_gemv_vec_kernel<scalar_t, 4><<<blocks, threads, 0, stream>>>(
+        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert, row_input, bias, out,
+        m_rows, n_cols, k_dim);
+  } else if (vectors >= 2 * kWarpSize) {
+    moe_gemv_vec_kernel<scalar_t, 2><<<blocks, threads, 0, stream>>>(
+        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert, row_input, bias, out,
+        m_rows, n_cols, k_dim);
+  } else {
+    moe_gemv_vec_kernel<scalar_t, 1><<<blocks, threads, 0, stream>>>(
+        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert, row_input, bias, out,
+        m_rows, n_cols, k_dim);
   }
 }
 
@@ -131,20 +221,18 @@ at::Tensor moe_gemv_cuda(
 
   if (x.scalar_type() == at::kBFloat16) {
     using scalar_t = at::BFloat16;
-    moe_gemv_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
-        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert.data_ptr<int32_t>(),
-        input_ptr,
+    launch_moe_gemv<scalar_t>(
+        x, w, row_expert.data_ptr<int32_t>(), input_ptr,
         (bias.has_value() && bias->defined()) ? bias->data_ptr<scalar_t>() : nullptr,
         out.data_ptr<scalar_t>(), static_cast<int>(m_rows), static_cast<int>(n_cols),
-        static_cast<int>(k_dim));
+        static_cast<int>(k_dim), blocks, threads, stream);
   } else if (x.scalar_type() == at::kHalf) {
     using scalar_t = at::Half;
-    moe_gemv_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
-        x.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), row_expert.data_ptr<int32_t>(),
-        input_ptr,
+    launch_moe_gemv<scalar_t>(
+        x, w, row_expert.data_ptr<int32_t>(), input_ptr,
         (bias.has_value() && bias->defined()) ? bias->data_ptr<scalar_t>() : nullptr,
         out.data_ptr<scalar_t>(), static_cast<int>(m_rows), static_cast<int>(n_cols),
-        static_cast<int>(k_dim));
+        static_cast<int>(k_dim), blocks, threads, stream);
   } else {
     TORCH_CHECK(false, "moe_gemv supports bf16 and fp16");
   }
