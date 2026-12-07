@@ -144,3 +144,54 @@ def test_super_mtp_greedy_is_lossless(tmp_path: Path) -> None:
         )
     )
     assert actual == expected
+
+
+def test_super_hybrid_mamba_attn_latent_mtp_greedy_is_lossless(tmp_path: Path) -> None:
+    """Nemotron-3-Super MTP on a full M*E hybrid (Mamba2 + Attn + LatentMoE)."""
+    torch.manual_seed(19)
+    raw = {
+        **_super_raw(),
+        "num_hidden_layers": 3,
+        "hybrid_override_pattern": "M*E",
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 4,
+        "ssm_state_size": 8,
+        "n_groups": 2,
+        "conv_kernel": 4,
+        "chunk_size": 8,
+    }
+    cfg = ModelConfig.from_pretrained(write_config(tmp_path / "super_hybrid", raw))
+    target = random_engine_weights(cfg, seed=19)
+    # Give MTP dedicated *E layers + final_layernorm on the last layer, matching
+    # the real Nemotron-3-Super checkpoint layout.
+    for key, val in list(target.items()):
+        if key.startswith("layers.1."):
+            target["mtp.layers.0." + key[len("layers.1.") :]] = val.clone()
+        elif key.startswith("layers.2."):
+            target["mtp.layers.1." + key[len("layers.2.") :]] = val.clone()
+    target["mtp.layers.1.final_layernorm.weight"] = torch.ones(cfg.hidden_size)
+
+    model = DecoderModel(cfg, target)
+    mtp = NextnMTP(cfg, target)
+    assert len(mtp.config.layers) == 2
+    tokenizer = Tokenizer.from_pretrained(tmp_path / "super_hybrid")
+    expected = "".join(
+        generate_greedy(
+            model, tokenizer, "super-hybrid", max_new_tokens=9, apply_chat_template=False
+        )
+    )
+    stats: dict[str, int] = {}
+    actual = "".join(
+        generate_mtp_greedy(
+            model,
+            mtp,
+            tokenizer,
+            "super-hybrid",
+            max_new_tokens=9,
+            num_speculative_tokens=3,
+            apply_chat_template=False,
+            stats=stats,
+        )
+    )
+    assert actual == expected
+    assert stats["rounds"] >= 1 and stats["drafted"] >= 1

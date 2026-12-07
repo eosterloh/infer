@@ -319,18 +319,18 @@ def _map_mtp_decoder_rest(
 
 
 def _map_nemotron_h_hf_name(hf_name: str) -> str | None:
-    if hf_name == "backbone.embeddings.weight":
+    if hf_name in {"backbone.embeddings.weight", "model.embeddings.weight"}:
         return "embed.weight"
-    if hf_name == "backbone.norm_f.weight":
+    if hf_name in {"backbone.norm_f.weight", "model.norm_f.weight"}:
         return "final_norm.weight"
     if hf_name == "lm_head.weight":
         return "lm_head.weight"
 
-    m = re.match(r"^backbone\.layers\.(\d+)\.(.+)$", hf_name)
+    m = re.match(r"^(?:backbone|model)\.layers\.(\d+)\.(.+)$", hf_name)
     if m:
         return _nemotron_layer(m.group(1), m.group(2))
 
-    m = re.match(r"^backbone\.mtp_layers\.(\d+)\.(.+)$", hf_name)
+    m = re.match(r"^(?:backbone|model)\.mtp_layers\.(\d+)\.(.+)$", hf_name)
     if m:
         mapped = _nemotron_layer(m.group(1), m.group(2))
         if mapped is None:
@@ -372,10 +372,14 @@ def _nemotron_layer(i: str, rest: str) -> str | None:
         return f"layers.{i}.moe.shared.up.weight"
     if rest == "mixer.shared_experts.down_proj.weight":
         return f"layers.{i}.moe.shared.down.weight"
-    if rest == "mixer.latent_down.weight":
+    if rest in {"mixer.latent_down.weight", "mixer.fc1_latent_proj.weight"}:
         return f"layers.{i}.moe.latent_down.weight"
-    if rest == "mixer.latent_up.weight":
+    if rest in {"mixer.latent_up.weight", "mixer.fc2_latent_proj.weight"}:
         return f"layers.{i}.moe.latent_up.weight"
+    if rest in {"mixer.experts.up_proj", "mixer.experts.up_proj.weight"}:
+        return f"layers.{i}.moe.experts.up.weight"
+    if rest in {"mixer.experts.down_proj", "mixer.experts.down_proj.weight"}:
+        return f"layers.{i}.moe.experts.down.weight"
     em = re.match(r"^mixer\.experts\.(\d+)\.(up_proj|down_proj)\.weight$", rest)
     if em:
         e, which = em.group(1), em.group(2)
@@ -850,6 +854,8 @@ _QUANT_SUFFIXES = (
     ".weight_scale_inv",
     ".input_scale",
     ".output_scale",
+    ".k_scale",
+    ".v_scale",
     ".weight_zero_point",
     ".qzeros",
     ".scales",

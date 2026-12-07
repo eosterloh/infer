@@ -125,10 +125,25 @@ def _iter_hf_names(hf_names: list[str] | set[str]) -> list[str]:
 
 
 def _expected_shapes(config: ModelConfig, engine_names) -> dict[str, tuple[int, ...]]:
-    """Blueprint shapes, with the short-conv layout taken from the checkpoint."""
+    """Blueprint shapes, with checkpoint-chosen layouts (split GDN conv, 3D Nemotron experts)."""
     expected = config.expected_shapes()
     split = any(str(n).endswith(".gdn.q_conv1d.weight") for n in engine_names)
     expected.update(config.gdn_conv_shapes(split=split))
+    if config.recipe_id == "nemotron_h" and any(
+        str(n).endswith(".moe.experts.up.weight") for n in engine_names
+    ):
+        n_e = config.n_routed_experts or 0
+        mi = config.moe_intermediate_size or config.intermediate_size
+        in_dim = config.moe_latent_size or config.hidden_size
+        for spec in config.layers:
+            p = f"layers.{spec.index}"
+            if f"{p}.moe.experts.up.weight" not in engine_names:
+                continue
+            for e in range(n_e):
+                expected.pop(f"{p}.moe.experts.{e}.up.weight", None)
+                expected.pop(f"{p}.moe.experts.{e}.down.weight", None)
+            expected[f"{p}.moe.experts.up.weight"] = (n_e, mi, in_dim)
+            expected[f"{p}.moe.experts.down.weight"] = (n_e, in_dim, mi)
     return expected
 
 
