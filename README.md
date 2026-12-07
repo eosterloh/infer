@@ -2,7 +2,7 @@
 
 From-scratch inference: HuggingFace folder in (`config.json` + safetensors) → logits → greedy or sampled tokens.
 
-Works today: drop in `config.json` + weights (safetensors or GGUF). Recipes: Llama, Mistral, Qwen2/3, Qwen2-MoE, Qwen3-MoE, Qwen3.5/Qwen3.8 (hybrid text, image/video, native MTP), Qwen3-Next, Qwen3.5-MoE, Yi, Gemma / Gemma2 / Gemma3, Phi / Phi-3 / Phi-4, Mixtral, Llama 4, GPT-2 / GPT-J / GPT-Neo / GPT-NeoX / GPT-BigCode, OPT, Bloom, Falcon, MPT, BitNet, GPT-OSS, DeepSeek V2 / V3, Granite / Granite SWA / GraniteMoE / GraniteMoE-SWA / GraniteMoE-Shared, OLMo / OLMo2 / OLMo3 / OLMoE / FlexOlmo / OLMo-Hybrid, SmolLM3, StarCoder2, Nemotron (dense), Cohere / Cohere2 / Cohere2-MoE, GLM / GLM4 / GLM4-MoE, StableLM, EXAONE 4 / EXAONE MoE, Arcee, PhiMoE, Hunyuan V1 MoE, ERNIE 4.5 MoE, DBRX, DiffLlama, Jamba (Mamba-1), Nemotron-H (Nano + Super LatentMoE). Llama-identical checkpoints (Helium, ERNIE 4.5 dense, Hunyuan dense, Seed-OSS, CWM, Ministral / Mistral3 text) auto-detect onto Llama/Mistral. Qwen2-VL / InternVL / Kimi text backbones alias onto Qwen2 / Llama / DeepSeek V3. Native MTP on Qwen3.5, DeepSeek V3, and Nemotron Super. Vision generate for Qwen3.5, Qwen2-VL / Qwen2.5-VL, Gemma3, Llama 4, and Mistral3. Sampling (`temperature`, `top_k`, `top_p`, `seed`) on decode. C++ RMSNorm / SiLU-mul kernels with a Python fallback. NVFP4/FP8 dequant on load.
+Works today: drop in `config.json` + weights (safetensors or GGUF). Recipes: Llama, Mistral, Qwen2/3, Qwen2-MoE, Qwen3-MoE, Qwen3.5/Qwen3.8 (hybrid text, image/video, native MTP), Qwen3-Next, Qwen3.5-MoE, Yi, Gemma / Gemma2 / Gemma3, Phi / Phi-3 / Phi-4, Mixtral, Llama 4, GPT-2 / GPT-J / GPT-Neo / GPT-NeoX / GPT-BigCode, OPT, Bloom, Falcon, MPT, BitNet, GPT-OSS, DeepSeek V2 / V3, Granite / Granite SWA / GraniteMoE / GraniteMoE-SWA / GraniteMoE-Shared, OLMo / OLMo2 / OLMo3 / OLMoE / FlexOlmo / OLMo-Hybrid, SmolLM3, StarCoder2, Nemotron (dense), Cohere / Cohere2 / Cohere2-MoE, GLM / GLM4 / GLM4-MoE, StableLM, EXAONE 4 / EXAONE MoE, Arcee, PhiMoE, Hunyuan V1 MoE, ERNIE 4.5 MoE, DBRX, DiffLlama, Jamba (Mamba-1), Nemotron-H (Nano + Super LatentMoE). Llama-identical checkpoints (Helium, ERNIE 4.5 dense, Hunyuan dense, Seed-OSS, CWM, Ministral / Mistral3 text) auto-detect onto Llama/Mistral. Qwen2-VL / InternVL / Kimi text backbones alias onto Qwen2 / Llama / DeepSeek V3. Native MTP on Qwen3.5, DeepSeek V3, and Nemotron Super (including Mamba-2 + Attention + LatentMoE hybrids). Vision generate for Qwen3.5, Qwen2-VL / Qwen2.5-VL, Gemma3, Llama 4, and Mistral3. Sampling (`temperature`, `top_k`, `top_p`, `seed`) on decode. C++/CUDA fused kernels with a Python fallback. Direct packed loading for native NVIDIA ModelOpt NVFP4 / mixed-precision FP8+NVFP4 checkpoints (plus on-load `INFER_QUANT=nvfp4|int4|fp8` packing).
 North star: **Nemotron NVFP4 fused on DGX Spark**, agent-runnable.
 
 ## How to read `engine/`
@@ -148,11 +148,19 @@ python scripts/download_llama.py --out ~/models/Llama-3.2-1B-Instruct
 python scripts/download_nano.py --out ~/models/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
 ```
 
-Parity vs HuggingFace:
+Parity vs HuggingFace (works for dense Llama and hybrid Nemotron-H checkpoints):
 
 ```bash
 python scripts/parity_check.py --model ~/models/Llama-3.2-1B-Instruct --device cuda
+python scripts/parity_check.py --model ~/models/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 --device cuda --use-cache
 python scripts/cache_parity_check.py --model ~/models/Llama-3.2-1B-Instruct --device cuda
+```
+
+Native pre-quantized NVIDIA ModelOpt NVFP4 / mixed-precision FP8+NVFP4 checkpoints load directly into packed `QuantWeight`s without dequantizing to BF16:
+
+```bash
+python -m engine.chat --model ~/models/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4 --device cuda \
+  --prompt "The capital of France is" --max-new-tokens 32
 ```
 
 ## Kernels
@@ -170,7 +178,7 @@ replaces, so a machine without nvcc runs the same, only slower.
 | `dequant` | unpack a packed weight for cuBLAS during prefill |
 | `attn_decode` | single-query attention over the KV cache, online softmax |
 | `moe_gemv`, `qmoe_gemv`, `moe_combine` | the MoE dispatch loop, routing on device |
-| `mamba2_scan`, `gdn_decode` | the recurrent mixers' Python step loops |
+| `mamba2_scan`, `causal_conv1d_step`, `gdn_decode` | the recurrent mixers' Python step loops and single-token depthwise conv updates |
 
 Knobs, all off-by-default unless noted:
 
@@ -179,7 +187,8 @@ Knobs, all off-by-default unless noted:
 | `INFER_KERNELS=0` | never load the extension (this is the benchmark baseline) |
 | `INFER_KERNELS_VERBOSE=1` | print the build log |
 | `INFER_CUDA_GRAPH=1` | capture and replay the decode step |
-| `INFER_QUANT=int4\|nvfp4\|fp8` | pack weights while loading (`INFER_QUANT_GROUP`, `INFER_QUANT_MIN_NUMEL`) |
+| `INFER_QUANT=int4\|nvfp4\|fp8` | pack dense weights while loading (`INFER_QUANT_GROUP`, `INFER_QUANT_MIN_NUMEL`) |
+| `INFER_DEQUANT_ON_LOAD=1` | unpack native ModelOpt NVFP4/FP8 checkpoints to compute dtype instead of keeping `QuantWeight`s |
 | `INFER_MOE_STACK=0` | keep per-expert tensors instead of one `[E, N, K]` block (default on) |
 | `INFER_QGEMV_MAX_ROWS` | rows the fused packed GEMV keeps before unpacking wins (default 16, measured; above 32 rows it chunks) |
 | `INFER_QUANT_HEAD` | pack the output head along with everything else (default 1; 0 costs 17-27% of decode and did not reliably improve the answer) |
