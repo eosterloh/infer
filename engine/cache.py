@@ -489,9 +489,9 @@ class RuntimeState:
         """Begin a target verification transaction without cloning fixed state."""
         if self._spec_base is not None:
             raise RuntimeError("speculative transaction already active")
-        if any(spec.mixer == MixerKind.MAMBA2 for spec in self.layers):
+        if any(spec.mixer == MixerKind.MAMBA1 for spec in self.layers):
             raise NotImplementedError(
-                "transactional speculative commit is implemented for Gated DeltaNet"
+                "transactional speculative commit is implemented for Gated DeltaNet and Mamba-2"
             )
         # Cloned, not aliased: the mixers write their state buffers in place, so
         # a reference would be overwritten by the very tokens this transaction
@@ -515,6 +515,16 @@ class RuntimeState:
             return
         self._spec_gdn[layer] = (recurrent_states, mixed_inputs)
 
+    def record_mamba2_speculation(
+        self,
+        layer: int,
+        recurrent_states: list[torch.Tensor],
+        bc_inputs: torch.Tensor,
+    ) -> None:
+        if self._spec_base is None:
+            return
+        self._spec_gdn[layer] = (recurrent_states, bc_inputs)
+
     def commit_speculative(self, accepted_tokens: int) -> None:
         """Commit one accepted verification prefix across KV, conv, and SSM."""
         if self._spec_base is None:
@@ -531,17 +541,21 @@ class RuntimeState:
         for layer, (states, mixed) in self._spec_gdn.items():
             if accepted_tokens > len(states):
                 raise ValueError(
-                    f"accepted {accepted_tokens} exceeds GDN trajectory {len(states)}"
+                    f"accepted {accepted_tokens} exceeds recurrent trajectory {len(states)}"
                 )
-            self.ssm_states[layer] = states[accepted_tokens - 1]
+            self._write_state(self.ssm_states, layer, states[accepted_tokens - 1], self.ssm_dtype)
             previous = base_conv[layer]
             assert previous is not None
             joined = torch.cat(
-                (previous, mixed[:, :accepted_tokens].transpose(1, 2)), dim=-1
+                (previous, mixed[:, :accepted_tokens].transpose(1, 2).to(dtype=previous.dtype)),
+                dim=-1,
             )
-            self.conv_states[layer] = joined[
-                :, :, -previous.shape[-1] :
-            ].contiguous()
+            self._write_state(
+                self.conv_states,
+                layer,
+                joined[:, :, -previous.shape[-1] :].contiguous(),
+                self.dtype,
+            )
             self._mamba_ready[layer] = True
         self._spec_base = None
         self._spec_gdn = {}
@@ -561,8 +575,8 @@ class RuntimeState:
         self.kv.truncate(int(base["kv_len"]))
         self._token_len = int(base["token_len"])
         self._mamba_ready = list(base["ready"])  # type: ignore[arg-type]
-        self.conv_states = _clone_states(base["conv"])  # type: ignore[arg-type]
-        self.ssm_states = _clone_states(base["ssm"])  # type: ignore[arg-type]
+        self.conv_states = _restore_states(self.conv_states, base["conv"])  # type: ignore[arg-type]
+        self.ssm_states = _restore_states(self.ssm_states, base["ssm"])  # type: ignore[arg-type]
         self._spec_base = None
         self._spec_gdn = {}
 

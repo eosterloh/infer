@@ -43,12 +43,10 @@ def mamba1(
     conv_w = weights[f"{p}.mamba1.conv1d.weight"]
     conv_b = weights.get(f"{p}.mamba1.conv1d.bias")
 
-    decode = (
-        cache is not None
-        and cache.conv_states[layer] is not None
-        and cache.mamba_ready(layer)
-        and s == 1
-    )
+    was_ready = cache is not None and cache.mamba_ready(layer)
+    has_conv = cache is not None and cache.conv_states[layer] is not None
+    decode = has_conv and was_ready and s == 1
+    continuation = has_conv and was_ready and s > 1
     if decode:
         assert cache is not None
         conv_state = cache.update_conv_step(layer, hidden_bc)
@@ -60,8 +58,22 @@ def mamba1(
             hidden_bc = F.silu(hidden_bc)
         else:
             hidden_bc = F.gelu(hidden_bc)
+    elif continuation:
+        assert cache is not None
+        previous = cache.conv_states[layer]
+        assert previous is not None
+        joined = torch.cat(
+            (previous, hidden_bc.transpose(1, 2).to(dtype=previous.dtype)), dim=-1
+        )
+        conv_out = F.conv1d(
+            joined, conv_w, bias=conv_b, padding=0, groups=inter
+        )[..., -s:]
+        cache.update_conv_prefill(layer, joined[..., -kernel:].contiguous())
+        hidden_bc = conv_out.transpose(1, 2).to(dtype=dtype)
+        hidden_bc = F.silu(hidden_bc) if act == "silu" else F.gelu(hidden_bc)
     else:
-        if cache is not None and cache.conv_states[layer] is not None:
+        if has_conv:
+            assert cache is not None
             bc_t = hidden_bc.transpose(1, 2)
             if s >= kernel:
                 conv_state = bc_t[:, :, -kernel:].contiguous()
@@ -103,7 +115,7 @@ def mamba1(
         y = (new_state * C_t.unsqueeze(1)).sum(dim=-1) + D * x_t
         y = y[:, None, :]
     else:
-        if cache is not None and cache.mamba_ready(layer) and cache.ssm_states[layer] is not None:
+        if was_ready and cache is not None and cache.ssm_states[layer] is not None:
             state = cache.ssm_states[layer].float().clone()
         else:
             state = torch.zeros(b, inter, state, device=device, dtype=torch.float32)

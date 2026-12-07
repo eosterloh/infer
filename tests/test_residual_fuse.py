@@ -159,3 +159,49 @@ def test_fused_add_layer_norm_matches_the_two_steps() -> None:
     want = F.layer_norm(want_residual, (32,), weight, bias, 1e-5)
     torch.testing.assert_close(got_residual, want_residual, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+def test_deferred_residual_does_not_double_scale_ffn_none_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mixer-only layers (Nemotron-H M/*) must apply residual_multiplier once."""
+    from engine.model import DecoderModel
+
+    raw = {
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "vocab_size": 32,
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "layer_norm_epsilon": 1e-5,
+        "max_position_embeddings": 32,
+        "tie_word_embeddings": False,
+        "torch_dtype": "float32",
+        "hybrid_override_pattern": "M*-",
+        "mamba_num_heads": 2,
+        "mamba_head_dim": 8,
+        "ssm_state_size": 4,
+        "n_groups": 1,
+        "conv_kernel": 4,
+        "residual_multiplier": 0.75,
+    }
+    folder = write_config(tmp_path / "nem_res", raw)
+    cfg = ModelConfig.from_pretrained(folder)
+    model = DecoderModel(cfg, random_engine_weights(cfg, seed=8))
+    prompt = torch.tensor([[1, 2, 3, 4]])
+    fused = model.forward(prompt)
+
+    def unfused(*args, **kwargs):
+        defer = kwargs.get("defer_ffn_add", False)
+        kwargs["incoming_delta"] = None
+        kwargs["defer_ffn_add"] = False
+        out = decoder_block(*args, **kwargs)
+        return (out, None) if defer else out
+
+    monkeypatch.setattr("engine.model.decoder_block", unfused)
+    plain = model.forward(prompt)
+    torch.testing.assert_close(fused, plain, atol=1e-5, rtol=1e-5)
