@@ -47,6 +47,7 @@ After Pass 1 you can trace: `python -m engine.chat --model ~/models/Llama-3.2-1B
 | [`engine/cache.py`](engine/cache.py) | `RuntimeState` = KV + Mamba conv/SSM |
 | [`engine/agent_api.py`](engine/agent_api.py) | `inspect_capabilities` / `load_engine` — public agent surface |
 | [`engine/structured.py`](engine/structured.py) | JSON Schema → byte-level pushdown matcher; `JsonConstraint.pick` picks the best legal token |
+| [`engine/serve.py`](engine/serve.py) | HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`) + [`engine/wire.py`](engine/wire.py) & [`engine/tool_parse.py`](engine/tool_parse.py); see [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
 | [`engine/capabilities.py`](engine/capabilities.py) | Older capability dict (Spark also has this) |
 | [`engine/runtime.py`](engine/runtime.py) | Older handle API; prefer `agent_api.py` if they overlap |
 
