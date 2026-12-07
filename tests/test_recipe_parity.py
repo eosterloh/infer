@@ -1369,3 +1369,178 @@ def test_exaone_moe_logits_match_transformers(tmp_path) -> None:
         hf_cls=ExaoneMoeConfig,
         hf_model_cls=ExaoneMoeForCausalLM,
     )
+
+
+def test_nemotron_h_hybrid_logits_and_decode_match_transformers(tmp_path) -> None:
+    try:
+        from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+        from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+    except ImportError:
+        pytest.skip("NemotronHForCausalLM not importable")
+    torch.manual_seed(17)
+    raw = {
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "vocab_size": 64,
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "layers_block_type": [
+            "linear_attention",
+            "moe",
+            "linear_attention",
+            "full_attention",
+            "moe",
+            "mlp",
+        ],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "layer_norm_epsilon": 1e-5,
+        "max_position_embeddings": 64,
+        "tie_word_embeddings": False,
+        "torch_dtype": "float32",
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 8,
+        "ssm_state_size": 8,
+        "n_groups": 2,
+        "conv_kernel": 4,
+        "chunk_size": 8,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 24,
+        "moe_shared_expert_intermediate_size": 32,
+        "routed_scaling_factor": 2.5,
+        "mlp_hidden_act": "relu2",
+        "n_group": 1,
+        "topk_group": 1,
+        "norm_topk_prob": True,
+    }
+    config = ModelConfig.from_pretrained(write_config(tmp_path / "nemotron_h", raw))
+    hf_config = NemotronHConfig(**_cfg_kwargs(NemotronHConfig, raw))
+    _sanitize_hf_config(hf_config, raw)
+    reference = NemotronHForCausalLM(hf_config).eval().float()
+    # Non-zero router biases exercise e_score_correction_bias in both models.
+    with torch.no_grad():
+        for name, buf in reference.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buf.copy_(torch.randn_like(buf) * 0.25)
+
+    weights: dict[str, torch.Tensor] = {}
+    for name, tensor in reference.state_dict().items():
+        mapped = map_hf_name(name, config)
+        assert mapped is not None, f"unmapped HF tensor {name}"
+        weights[mapped] = tensor.detach().float()
+
+    model = DecoderModel(config, weights)
+    ids = torch.randint(0, config.vocab_size, (1, 9))
+
+    with torch.inference_mode():
+        # 1. Full prefill vs HF
+        expected = reference(ids, use_cache=False).logits.float()
+        actual = model.forward(ids).float()
+        torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-5)
+        assert torch.equal(actual.argmax(dim=-1), expected.argmax(dim=-1))
+
+        # 2. Prefill + step-by-step cached decode vs HF
+        cache = model.make_cache(batch_size=1, device=ids.device, dtype=torch.float32)
+        pieces = [model.forward(ids[:, :5], cache=cache).float()]
+        for pos in range(5, ids.shape[1]):
+            pieces.append(model.forward(ids[:, pos : pos + 1], cache=cache).float())
+        decoded = torch.cat(pieces, dim=1)
+        torch.testing.assert_close(decoded, expected, atol=1e-4, rtol=1e-4)
+        assert torch.equal(decoded.argmax(dim=-1), expected.argmax(dim=-1))
+
+        # 3. Multi-token continuation on warm cache (s > 1 and s < conv_kernel)
+        cont_cache = model.make_cache(batch_size=1, device=ids.device, dtype=torch.float32)
+        p0 = model.forward(ids[:, :4], cache=cont_cache).float()
+        p1 = model.forward(ids[:, 4:7], cache=cont_cache).float()
+        p2 = model.forward(ids[:, 7:], cache=cont_cache).float()
+        continued = torch.cat((p0, p1, p2), dim=1)
+        torch.testing.assert_close(continued, expected, atol=1e-4, rtol=1e-4)
+
+        # 4. Left-padded batch with attention_mask vs HF
+        batch_ids = torch.tensor(
+            [[0, 0, *ids[0, :5].tolist()], ids[0, :7].tolist()], dtype=torch.long
+        )
+        attn_mask = torch.tensor(
+            [[0, 0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]], dtype=torch.long
+        )
+        hf_padded = reference(batch_ids, attention_mask=attn_mask, use_cache=False).logits.float()
+        our_padded = model.forward(batch_ids, attention_mask=attn_mask).float()
+        torch.testing.assert_close(
+            our_padded[0, 2:], hf_padded[0, 2:], atol=1e-4, rtol=1e-4
+        )
+        torch.testing.assert_close(our_padded[1], hf_padded[1], atol=1e-4, rtol=1e-4)
+
+
+def test_nemotron_h_latent_moe_and_groups_match_transformers(tmp_path) -> None:
+    try:
+        from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+        from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
+    except ImportError:
+        pytest.skip("NemotronHForCausalLM not importable")
+    torch.manual_seed(29)
+    raw = {
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "vocab_size": 64,
+        "hidden_size": 32,
+        "intermediate_size": 32,
+        "hybrid_override_pattern": "ME*E",
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "layer_norm_epsilon": 1e-5,
+        "max_position_embeddings": 64,
+        "tie_word_embeddings": False,
+        "torch_dtype": "float32",
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 8,
+        "ssm_state_size": 8,
+        "n_groups": 2,
+        "conv_kernel": 4,
+        "chunk_size": 8,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 16,
+        "moe_shared_expert_intermediate_size": 24,
+        "moe_latent_size": 16,
+        "routed_scaling_factor": 5.0,
+        "mlp_hidden_act": "relu2",
+        "n_group": 2,
+        "topk_group": 1,
+        "norm_topk_prob": True,
+    }
+    config = ModelConfig.from_pretrained(write_config(tmp_path / "nemotron_super", raw))
+    hf_kwargs = _cfg_kwargs(NemotronHConfig, raw)
+    hf_kwargs["hybrid_override_pattern"] = raw["hybrid_override_pattern"]
+    hf_config = NemotronHConfig(**hf_kwargs)
+    _sanitize_hf_config(hf_config, raw)
+    reference = NemotronHForCausalLM(hf_config).eval().float()
+    with torch.no_grad():
+        for name, buf in reference.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buf.copy_(torch.randn_like(buf) * 0.3)
+
+    weights = {
+        map_hf_name(name, config): tensor.detach().float()
+        for name, tensor in reference.state_dict().items()
+    }
+    assert None not in weights
+    model = DecoderModel(config, weights)
+    ids = torch.randint(0, config.vocab_size, (1, 7))
+    with torch.inference_mode():
+        expected = reference(ids, use_cache=False).logits.float()
+        actual = model.forward(ids).float()
+        torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-5)
+        assert torch.equal(actual.argmax(dim=-1), expected.argmax(dim=-1))
+
+        cache = model.make_cache(batch_size=1, device=ids.device, dtype=torch.float32)
+        pre = model.forward(ids[:, :4], cache=cache).float()
+        steps = [model.forward(ids[:, t : t + 1], cache=cache).float() for t in range(4, 7)]
+        torch.testing.assert_close(
+            torch.cat([pre, *steps], dim=1), expected, atol=1e-4, rtol=1e-4
+        )

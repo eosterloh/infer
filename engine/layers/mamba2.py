@@ -66,6 +66,7 @@ def mamba2(
     layer: int,
     config: ModelConfig,
     cache: RuntimeState | None = None,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Nemotron-H Mamba-2 mixer. x: [B, S, H] (already prenormed)."""
     if (
@@ -89,6 +90,11 @@ def mamba2(
     dtype = x.dtype
     device = x.device
 
+    mask: torch.Tensor | None = None
+    if attention_mask is not None:
+        mask = attention_mask[:, -s:, None].to(device=device, dtype=dtype)
+        x = x * mask
+
     in_proj = weights[f"{p}.mamba.in_proj.weight"]
     out_proj = weights[f"{p}.mamba.out_proj.weight"]
     conv_w = weights[f"{p}.mamba.conv1d.weight"]
@@ -102,13 +108,13 @@ def mamba2(
     # d_mlp is 0 for Nemotron-H: split = gate | B_C | dt
     gate, bc, dt = projected.split([inter, conv_dim, n_heads], dim=-1)
 
-    # Decode = single new token after we've already primed mamba state.
-    decode = (
-        cache is not None
-        and cache.conv_states[layer] is not None
-        and cache.mamba_ready(layer)
-        and s == 1
-    )
+    # Capture readiness before conv updates mutate `_mamba_ready[layer]`, so a
+    # fresh prefill passes `has_state=False` to the SSM scan instead of reading
+    # whatever happened to sit in the state buffer.
+    was_ready = cache is not None and cache.mamba_ready(layer)
+    has_conv = cache is not None and cache.conv_states[layer] is not None
+    decode = has_conv and was_ready and s == 1
+    continuation = has_conv and was_ready and s > 1
 
     if decode:
         assert cache is not None
@@ -118,8 +124,21 @@ def mamba2(
         if conv_b is not None:
             bc_out = bc_out + conv_b
         bc_out = F.silu(bc_out)[:, None, :]  # [B, 1, conv_dim]
+    elif continuation:
+        assert cache is not None
+        previous = cache.conv_states[layer]
+        assert previous is not None
+        joined = torch.cat(
+            (previous, bc.transpose(1, 2).to(dtype=previous.dtype)), dim=-1
+        )
+        bc_conv = F.conv1d(
+            joined, conv_w, bias=conv_b, padding=0, groups=conv_dim
+        )[..., -s:]
+        cache.update_conv_prefill(layer, joined[..., -kernel:].contiguous())
+        bc_out = F.silu(bc_conv.transpose(1, 2)).to(dtype=dtype)
     else:
-        if cache is not None and cache.conv_states[layer] is not None:
+        if has_conv:
+            assert cache is not None
             # Prefill: store last `kernel` tokens of bc (left-pad if short)
             bc_t = bc.transpose(1, 2)  # [B, C, S]
             if s >= kernel:
@@ -128,6 +147,9 @@ def mamba2(
                 conv_state = F.pad(bc_t, (kernel - s, 0))
             cache.update_conv_prefill(layer, conv_state)
         bc_out = F.silu(_depthwise_conv1d(bc, conv_w, conv_b, kernel))
+
+    if mask is not None:
+        bc_out = bc_out * mask.to(dtype=bc_out.dtype)
 
     x_ssm, B, C = bc_out.split(
         [inter, n_groups * state_size, n_groups * state_size], dim=-1
@@ -140,9 +162,17 @@ def mamba2(
     if dt_limit is not None and len(dt_limit) == 2:
         dt_lo, dt_hi = float(dt_limit[0]), float(dt_limit[1])
 
+    trajectory: list[torch.Tensor] | None = (
+        [] if cache is not None and cache.is_speculating else None
+    )
+
     # One fused scan for both prefill and decode: the recurrent state stays in
     # registers, so it moves once per layer instead of once per token.
-    if cache is not None and cache.ssm_states[layer] is not None:
+    if (
+        trajectory is None
+        and cache is not None
+        and cache.ssm_states[layer] is not None
+    ):
         fused = mamba2_scan(
             x_ssm.reshape(b, s, n_heads, head_dim).contiguous(),
             dt.contiguous(),
@@ -152,7 +182,7 @@ def mamba2(
             C.reshape(b, s, n_groups, state_size).contiguous(),
             D,
             cache.ssm_states[layer],
-            has_state=cache.mamba_ready(layer),
+            has_state=was_ready,
             dt_lo=dt_lo,
             dt_hi=dt_hi,
         )
@@ -183,7 +213,7 @@ def mamba2(
     B_h = B_g.repeat_interleave(reps, dim=2)  # [B,S,H,N]
     C_h = C_g.repeat_interleave(reps, dim=2)
 
-    if decode:
+    if decode and trajectory is None:
         assert cache is not None and cache.ssm_states[layer] is not None
         # Single-step recurrence (matches HF decode branch math)
         dt_t = dt[:, 0, :]  # [B, H]
@@ -204,7 +234,7 @@ def mamba2(
         y = y.reshape(b, 1, inter)
     else:
         # Sequential scan (correct, DIY-readable; not the chunk SSD fast path)
-        if cache is not None and cache.mamba_ready(layer) and cache.ssm_states[layer] is not None:
+        if was_ready and cache is not None and cache.ssm_states[layer] is not None:
             state = cache.ssm_states[layer].float().clone()
         else:
             state = torch.zeros(
@@ -220,6 +250,8 @@ def mamba2(
             dB = dt_exp[..., None] * B_t[:, :, None, :]
             x_t = x_h[:, t]
             state = state * dA + dB * x_t[..., None]
+            if trajectory is not None:
+                trajectory.append(state.clone())
             C_t = C_h[:, t]
             y_t = torch.einsum("bhdn,bhn->bhd", state, C_t)
             y_t = y_t + x_t * D.float()[None, :, None]
@@ -227,6 +259,8 @@ def mamba2(
         y = torch.stack(ys, dim=1).reshape(b, s, inter)
         if cache is not None:
             cache.update_ssm(layer, state)
+            if trajectory is not None:
+                cache.record_mamba2_speculation(layer, trajectory, bc)
 
     group_size = inter // n_groups
     scan_out = _rms_norm_gated(

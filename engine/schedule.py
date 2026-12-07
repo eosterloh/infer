@@ -112,6 +112,30 @@ def dense_or_moe_schedule(
     )
 
 
+_NEMOTRON_BLOCK_TO_CHAR = {
+    "linear_attention": "M",
+    "mamba": "M",
+    "mamba2": "M",
+    "moe": "E",
+    "full_attention": "*",
+    "attention": "*",
+    "mlp": "-",
+}
+
+
+def _nemotron_pattern_from_block_types(block_types: list[str] | tuple[str, ...]) -> str:
+    chars: list[str] = []
+    for i, kind in enumerate(block_types):
+        ch = _NEMOTRON_BLOCK_TO_CHAR.get(str(kind).lower().replace("-", "_"))
+        if ch is None:
+            raise ValueError(
+                f"unknown nemotron_h layers_block_type[{i}]={kind!r}; "
+                f"expected one of {sorted(_NEMOTRON_BLOCK_TO_CHAR)}"
+            )
+        chars.append(ch)
+    return "".join(chars)
+
+
 def build_schedule(config: ModelConfig) -> tuple[LayerSpec, ...]:
     """Build layer schedule from already-detected recipe + config fields."""
     if config.layers:
@@ -128,6 +152,10 @@ def build_schedule(config: ModelConfig) -> tuple[LayerSpec, ...]:
         pattern = getattr(config, "hybrid_override_pattern", None) or (
             raw.get("hybrid_override_pattern")
         )
+        if not pattern:
+            block_types = raw.get("layers_block_type") or getattr(config, "layer_types", None)
+            if block_types:
+                pattern = _nemotron_pattern_from_block_types(block_types)
         if not pattern:
             raise ValueError(
                 "nemotron_h config missing hybrid_override_pattern — cannot build schedule"

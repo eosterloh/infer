@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from engine.cache import KVCache, RuntimeState
 from engine.config import ModelConfig
 from engine.layers.block import decoder_block
+from engine.layers.linear import dense
 from engine.layers.norm import gemma_rms_norm, rms_norm
 from engine.layers.rope import (
     _inv_freq_default,
@@ -193,7 +194,7 @@ class Qwen35MTP:
             self.root["pre_fc_norm_hidden.weight"],
             self.config.rms_norm_eps,
         )
-        x = F.linear(
+        x = dense(
             torch.cat((embedding, hidden), dim=-1), self.root["fc.weight"]
         )
 
@@ -225,7 +226,7 @@ class Qwen35MTP:
         hidden_out = gemma_rms_norm(
             x, self.root["norm.weight"], self.config.rms_norm_eps
         )
-        return F.linear(hidden_out, self.lm_head), hidden_out
+        return dense(hidden_out, self.lm_head), hidden_out
 
 
 @runtime_checkable
@@ -284,7 +285,7 @@ def _strip_mtp_layer_prefix(
     weights: dict[str, torch.Tensor], src_index: int, dst_index: int
 ) -> dict[str, torch.Tensor]:
     prefix = f"mtp.layers.{src_index}."
-    skip = ("enorm.", "hnorm.", "eh_proj.", "shared_head.")
+    skip = ("enorm.", "hnorm.", "eh_proj.", "shared_head.", "final_layernorm.")
     dest = f"layers.{dst_index}."
     out: dict[str, torch.Tensor] = {}
     for name, tensor in weights.items():
@@ -346,10 +347,20 @@ class NextnMTP:
                 "DeepSeek/Nemotron MTP requires mtp.layers.0.{enorm,hnorm,eh_proj}"
             ) from exc
 
-        head_key = f"mtp.layers.{fusion_index}.shared_head.norm.weight"
-        self.head_norm = target_weights.get(
-            head_key,
-            torch.ones(config.hidden_size, device=self.device, dtype=self.dtype),
+        dedicated = _dedicated_mtp_indices(target_weights)
+        head_candidates = [f"mtp.layers.{fusion_index}.shared_head.norm.weight"]
+        if dedicated:
+            head_candidates.append(f"mtp.layers.{dedicated[-1]}.final_layernorm.weight")
+        head_candidates.append(f"mtp.layers.{fusion_index}.final_layernorm.weight")
+        head_norm = None
+        for key in head_candidates:
+            if key in target_weights:
+                head_norm = target_weights[key]
+                break
+        self.head_norm = (
+            head_norm
+            if head_norm is not None
+            else torch.ones(config.hidden_size, device=self.device, dtype=self.dtype)
         )
         self.root = {
             "enorm.weight": self.enorm,
@@ -358,7 +369,6 @@ class NextnMTP:
             "shared_head.norm.weight": self.head_norm,
         }
 
-        dedicated = _dedicated_mtp_indices(target_weights)
         layer_weights: dict[str, torch.Tensor] = {}
         specs: list[LayerSpec] = []
         if dedicated:
@@ -449,7 +459,7 @@ class NextnMTP:
         hidden = _norm_weight(
             previous_hidden, self.hnorm, self.config.rms_norm_eps, self.norm_kind
         )
-        hidden = F.linear(torch.cat((embedding, hidden), dim=-1), self.eh_proj)
+        hidden = dense(torch.cat((embedding, hidden), dim=-1), self.eh_proj)
 
         if self.use_rope and self._inv_freq is not None:
             if position_ids.dim() == 3:
@@ -484,7 +494,7 @@ class NextnMTP:
         hidden_out = _norm_weight(
             hidden, self.head_norm, self.config.rms_norm_eps, self.norm_kind
         )
-        return F.linear(hidden_out, self.lm_head), hidden_out
+        return dense(hidden_out, self.lm_head), hidden_out
 
 
 def build_mtp(

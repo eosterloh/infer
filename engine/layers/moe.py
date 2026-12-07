@@ -584,6 +584,16 @@ def _moe_nemotron(
         expert_in = dense(flat, weights[f"{p}.moe.latent_down.weight"])
 
     stack = expert_stack(weights, p)
+    packed_3d = (
+        stack is None
+        and f"{p}.moe.experts.up.weight" in weights
+        and f"{p}.moe.experts.down.weight" in weights
+    )
+    if packed_3d:
+        stack = {
+            "up": weights[f"{p}.moe.experts.up.weight"],
+            "down": weights[f"{p}.moe.experts.down.weight"],
+        }
 
     def run(idx: int, tok: torch.Tensor) -> torch.Tensor:
         expert = (

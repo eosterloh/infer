@@ -189,7 +189,7 @@ def _quantize_stacks(
 _EXPERT_KEY = re.compile(r"^(layers\.\d+\.moe)\.experts\.(\d+)\.(gate|up|down)\.(weight|bias)$")
 
 # Recipes whose checkpoints already ship one [E, ...] block per projection.
-_PACKED_KEY = re.compile(r"^(layers\.\d+\.moe)\.experts\.(gate_up|down)\.(weight|bias)$")
+_PACKED_KEY = re.compile(r"^(layers\.\d+\.moe)\.experts\.(gate_up|up|down)\.(weight|bias)$")
 
 
 def adopt_packed_experts(

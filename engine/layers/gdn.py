@@ -324,8 +324,6 @@ def gated_delta_net(
     if continuation:
         assert cache is not None
         initial = cache.ssm_states[layer]
-    elif cache is not None and cache.mamba_ready(layer) and cache.ssm_states[layer] is not None:
-        initial = cache.ssm_states[layer]
 
     trajectory: list[torch.Tensor] | None = (
         [] if cache is not None and cache.is_speculating else None

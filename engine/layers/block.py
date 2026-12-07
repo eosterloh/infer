@@ -84,7 +84,9 @@ def decoder_block(
                 q_positions=q_positions,
             )
         if spec.mixer == MixerKind.MAMBA2:
-            return mamba2(h, weights, layer, config, cache=cache)
+            return mamba2(
+                h, weights, layer, config, cache=cache, attention_mask=attention_mask
+            )
         if spec.mixer == MixerKind.MAMBA1:
             return mamba1(h, weights, layer, config, cache=cache)
         if spec.mixer == MixerKind.GATED_DELTANET:
@@ -179,10 +181,9 @@ def decoder_block(
         mixed = run_mixer(h)
 
     if spec.ffn == FfnKind.NONE:
-        delta = None if mixed is None else mixed * scale
         if defer_ffn_add:
-            return x, delta
-        return x if delta is None else x + delta
+            return x, mixed
+        return x if mixed is None else x + mixed * scale
 
     nkey = f"{p}.input_norm" if spec.mixer == MixerKind.NONE else f"{p}.post_attn_norm"
     if mixed is None:

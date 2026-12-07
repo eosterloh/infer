@@ -223,3 +223,53 @@ def test_mamba_two_layer_single_token_prefill(tmp_path: Path) -> None:
     )
     torch.testing.assert_close(y1_cache, y1, atol=1e-5, rtol=1e-5)
     assert cache.mamba_ready(0) and cache.mamba_ready(1)
+
+
+def test_mamba_multi_token_continuation_matches_full(tmp_path: Path) -> None:
+    """Continuing a warm Mamba-2 cache with s > 1 must preserve conv history."""
+    torch.manual_seed(3)
+    cfg = _mamba_cfg(tmp_path)
+    w = _mamba_weights(cfg)
+    x = torch.randn(1, 9, cfg.hidden_size)
+    xn = rms_norm(x, w["layers.0.input_norm.weight"], cfg.rms_norm_eps)
+    y_full = mamba2(xn, w, 0, cfg, cache=None)
+
+    cache = RuntimeState(cfg, batch_size=1, device="cpu", dtype=torch.float32)
+    y0 = mamba2(xn[:, :3], w, 0, cfg, cache=cache)
+    y1 = mamba2(xn[:, 3:6], w, 0, cfg, cache=cache)  # s=3 < conv_kernel=4
+    y2 = mamba2(xn[:, 6:8], w, 0, cfg, cache=cache)  # s=2 < conv_kernel=4
+    y3 = mamba2(xn[:, 8:], w, 0, cfg, cache=cache)   # s=1 decode
+    y_stream = torch.cat((y0, y1, y2, y3), dim=1)
+    torch.testing.assert_close(y_stream, y_full, atol=2e-4, rtol=2e-4)
+
+
+def test_mamba_fresh_prefill_ignores_stale_ssm_buffer(tmp_path: Path) -> None:
+    """has_state must be False on a fresh prefill even after conv state updates."""
+    torch.manual_seed(4)
+    cfg = _mamba_cfg(tmp_path)
+    w = _mamba_weights(cfg)
+    x = torch.randn(1, 5, cfg.hidden_size)
+    xn = rms_norm(x, w["layers.0.input_norm.weight"], cfg.rms_norm_eps)
+    want = mamba2(xn, w, 0, cfg, cache=None)
+
+    cache = RuntimeState(cfg, batch_size=1, device="cpu", dtype=torch.float32)
+    assert cache.ssm_states[0] is not None
+    cache.ssm_states[0].fill_(1e4)
+    got = mamba2(xn, w, 0, cfg, cache=cache)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+def test_mamba_attention_mask_zeros_padding(tmp_path: Path) -> None:
+    """Leading padding tokens masked by attention_mask must not taint real tokens."""
+    torch.manual_seed(5)
+    cfg = _mamba_cfg(tmp_path)
+    w = _mamba_weights(cfg)
+    w["layers.0.mamba.conv1d.bias"] = torch.randn_like(w["layers.0.mamba.conv1d.bias"]) * 0.1
+    real = torch.randn(1, 4, cfg.hidden_size)
+    pad = torch.randn(1, 2, cfg.hidden_size) * 10.0
+    padded = torch.cat((pad, real), dim=1)
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1]], dtype=torch.long)
+
+    y_real = mamba2(real, w, 0, cfg, cache=None)
+    y_padded = mamba2(padded, w, 0, cfg, cache=None, attention_mask=mask)
+    torch.testing.assert_close(y_padded[:, 2:], y_real, atol=1e-5, rtol=1e-5)

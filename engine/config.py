@@ -329,7 +329,14 @@ class ModelConfig:
             dtype = str(dtype)
 
         arches = raw.get("architectures") or []
-        num_layers = int(raw["num_hidden_layers"])
+        if "num_hidden_layers" in raw and raw["num_hidden_layers"] is not None:
+            num_layers = int(raw["num_hidden_layers"])
+        elif raw.get("layers_block_type"):
+            num_layers = len(raw["layers_block_type"])
+        elif raw.get("hybrid_override_pattern"):
+            num_layers = len(str(raw["hybrid_override_pattern"]))
+        else:
+            raise KeyError("num_hidden_layers")
         eps = float(
             raw.get(
                 "rms_norm_eps",
@@ -1105,16 +1112,18 @@ class ModelConfig:
         conv_dim = self.mamba_conv_dim
         proj = inter + conv_dim + n_heads
         k = self.conv_kernel
-        return {
+        shapes = {
             f"{p}.mamba.in_proj.weight": (proj, h),
             f"{p}.mamba.out_proj.weight": (h, inter),
             f"{p}.mamba.conv1d.weight": (conv_dim, 1, k),
-            f"{p}.mamba.conv1d.bias": (conv_dim,),
             f"{p}.mamba.A_log": (n_heads,),
             f"{p}.mamba.D": (n_heads,),
             f"{p}.mamba.dt_bias": (n_heads,),
             f"{p}.mamba.norm.weight": (inter,),
         }
+        if bool((self.raw or {}).get("use_conv_bias", True)):
+            shapes[f"{p}.mamba.conv1d.bias"] = (conv_dim,)
+        return shapes
 
     def _mamba1_shapes(self, p: str) -> dict[str, tuple[int, ...]]:
         raw = self.raw or {}
