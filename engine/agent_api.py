@@ -83,7 +83,16 @@ def inspect_capabilities(model_dir: str | Path) -> Capabilities:
     has_dense = any(s.ffn == FfnKind.DENSE_MLP for s in layers)
     rope = config.pos_kind == "rope"
 
-    nvfp4, fp8, mtp = detect_quant_flags(config.raw or {}, model_dir.name)
+    quant_cfg = None
+    hf_qcfg = model_dir / "hf_quant_config.json"
+    if hf_qcfg.is_file():
+        try:
+            quant_cfg = json.loads(hf_qcfg.read_text(encoding="utf-8"))
+        except Exception:
+            quant_cfg = None
+    nvfp4, fp8, mtp = detect_quant_flags(
+        config.raw or {}, model_dir.name, quant_config=quant_cfg
+    )
     missing = detect_missing(config.raw or {}, model_dir.name)
     runnable = recipe_can_run(recipe_id, missing)
 
@@ -113,9 +122,9 @@ def inspect_capabilities(model_dir: str | Path) -> Capabilities:
     elif vision_family is not None:
         notes.append("image/video tower and multimodal generate available")
     if nvfp4:
-        notes.append("NVFP4 advertised — dequant-on-load (not fused)")
+        notes.append("NVFP4 advertised — direct packed QuantWeight load (fused qgemv/qmoe_gemv on CUDA)")
     if fp8:
-        notes.append("FP8 advertised — dequant-on-load (not fused)")
+        notes.append("FP8 advertised — direct packed QuantWeight load (fused qgemv/qmoe_gemv on CUDA)")
 
     return Capabilities(
         recipe_id=recipe_id,
@@ -401,7 +410,15 @@ def memory_preflight(
         # Packing happens shard by shard during the load, so the estimate is the
         # packed model plus room for the shard being converted.
         per_param = _QUANT_BYTES_PER_PARAM.get(quant.lower(), per_param)
-    resident = params * per_param
+    native_packed = (
+        bool(profile.get("native_quant"))
+        and os.environ.get("INFER_DEQUANT_ON_LOAD", "0") != "1"
+        and dtype not in ("float32", "fp32", "float")
+    )
+    if native_packed:
+        resident = min(float(profile["bytes"]), params * per_param) if quant else float(profile["bytes"])
+    else:
+        resident = params * per_param
     # Two transients ride on top of the resident model: the shard being read and
     # converted, and — when the experts get stacked — one layer's worth of them
     # existing twice while the block is concatenated.
@@ -521,6 +538,20 @@ def load_engine(
             **({"min_numel": int(min_numel)} if min_numel else {}),
         )
         quant_report = quantization_report(weights)
+    else:
+        from engine.quantize import quantization_report
+        from engine.qweight import QuantWeight
+
+        has_packed = any(isinstance(v, QuantWeight) for v in weights.values()) or any(
+            isinstance(inner, QuantWeight)
+            for v in weights.values()
+            if isinstance(v, dict)
+            for block in v.values()
+            if isinstance(block, dict)
+            for inner in block.values()
+        )
+        if has_packed:
+            quant_report = quantization_report(weights)
     model = DecoderModel(config, weights)
     tokenizer = Tokenizer.from_pretrained(model_dir)
     vision_weights = None

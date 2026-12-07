@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from safetensors.torch import load_file
 from engine.config import ModelConfig
 from engine.maps import is_ignored_hf_name, is_quant_aux, map_gguf_name, map_hf_name
 from engine.memory import check_floor
-from engine.quant import maybe_dequant_state
+from engine.quant import dequant_single, maybe_dequant_state, try_as_quant_weight
 
 _map_hf_name = map_hf_name
 _map_llama_hf_name = map_hf_name
@@ -345,6 +346,15 @@ def apply_tied_embeddings(
     return state
 
 
+_KEEP_FP32_SUFFIXES = (
+    "e_score_correction_bias",
+    "moe.gate.weight",
+    ".A_log",
+    ".dt_bias",
+    ".D",
+)
+
+
 def cast_and_to_device(
     state: dict[str, torch.Tensor],
     dtype: torch.dtype,
@@ -359,10 +369,8 @@ def cast_and_to_device(
     for name, tensor in state.items():
         if tied and name == "lm_head.weight":
             continue
-        # Keep router bias / gate weights that are float32 in the checkpoint.
-        if tensor.dtype == torch.float32 and name.endswith(
-            ("e_score_correction_bias", "moe.gate.weight")
-        ):
+        # Keep router / SSM state parameters that are float32 in the checkpoint.
+        if tensor.dtype == torch.float32 and name.endswith(_KEEP_FP32_SUFFIXES):
             out[name] = tensor.to(device=device)
         else:
             out[name] = tensor.to(device=device, dtype=dtype)
@@ -405,9 +413,7 @@ def count_params(state: dict[str, torch.Tensor]) -> int:
 def _cast_one(
     name: str, tensor: torch.Tensor, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
-    if tensor.dtype == torch.float32 and name.endswith(
-        ("e_score_correction_bias", "moe.gate.weight")
-    ):
+    if tensor.dtype == torch.float32 and name.endswith(_KEEP_FP32_SUFFIXES):
         return tensor.to(device=device)
     return tensor.to(device=device, dtype=dtype)
 
@@ -446,6 +452,17 @@ _DTYPE_BYTES = {
 _LAYER_EXPERT = re.compile(r"\.(\d+)\.[^.]*.*expert")
 
 
+def _quant_aux_role(hf_name: str) -> tuple[str, str] | None:
+    """If ``hf_name`` is a weight scale tensor, return (base_weight_key, role)."""
+    if hf_name.endswith(".weight_scale_inv"):
+        return hf_name[: -len(".weight_scale_inv")] + ".weight", "scale"
+    if hf_name.endswith(".weight_scale"):
+        return hf_name[: -len(".weight_scale")] + ".weight", "scale"
+    if hf_name.endswith(".weight_scale_2"):
+        return hf_name[: -len(".weight_scale_2")] + ".weight", "scale2"
+    return None
+
+
 def checkpoint_profile(model_dir: str | Path) -> dict[str, int]:
     """Shapes and dtypes from the shard headers, without reading the tensors.
 
@@ -462,28 +479,56 @@ def checkpoint_profile(model_dir: str | Path) -> dict[str, int]:
     total = 0
     largest_shard = 0
     experts: dict[str, int] = {}
+    native_quant = 0
+    scale_bases: set[str] = set()
+    shard_headers: list[list[tuple[str, int, str]]] = []
+
     for shard in _shard_paths(Path(model_dir)):
-        shard_bytes = 0
+        entries: list[tuple[str, int, str]] = []
         with safe_open(str(shard), framework="pt") as f:
             for key in f.keys():
                 sliced = f.get_slice(key)
                 count = 1
                 for dim in sliced.get_shape():
                     count *= int(dim)
-                width = _DTYPE_BYTES.get(str(sliced.get_dtype()).upper(), 2)
-                numel += count
-                total += count * width
-                shard_bytes += count * width
+                dt = str(sliced.get_dtype()).upper()
+                entries.append((key, count, dt))
+                aux = _quant_aux_role(key)
+                if aux is not None:
+                    scale_bases.add(aux[0])
+        shard_headers.append(entries)
+
+    for entries in shard_headers:
+        shard_bytes = 0
+        for key, count, dt in entries:
+            width = _DTYPE_BYTES.get(dt, 2)
+            nbytes = count * width
+            total += nbytes
+            shard_bytes += nbytes
+            if is_quant_aux(key):
                 found = _LAYER_EXPERT.search(key)
                 if found:
                     layer = found.group(1)
-                    experts[layer] = experts.get(layer, 0) + count * width
+                    experts[layer] = experts.get(layer, 0) + nbytes
+                continue
+            if dt == "U8" and key in scale_bases:
+                native_quant = 1
+                numel += count * 2
+            else:
+                if dt in {"F8_E4M3", "F8_E5M2"}:
+                    native_quant = 1
+                numel += count
+            found = _LAYER_EXPERT.search(key)
+            if found:
+                layer = found.group(1)
+                experts[layer] = experts.get(layer, 0) + nbytes
         largest_shard = max(largest_shard, shard_bytes)
     return {
         "numel": numel,
         "bytes": total,
         "shard_bytes": largest_shard,
         "expert_layer_bytes": max(experts.values()) if experts else 0,
+        "native_quant": native_quant,
     }
 
 
@@ -503,10 +548,14 @@ def load_weights(
 ) -> dict[str, torch.Tensor]:
     """Deserialize shard-by-shard onto device so we do not hold a CPU+GPU copy.
 
-    With ``quant`` set, each tensor is packed as it arrives and the dense copy is
-    dropped immediately, so peak memory tracks the packed model plus one shard
-    rather than the full BF16 checkpoint. That is the difference between a 30B
-    model fitting on the Spark and the whole box swapping.
+    Native ModelOpt NVFP4 / FP8 tensors stay packed as ``QuantWeight`` directly
+    from the safetensors bytes (including when a weight and its scale tensors
+    span a shard boundary, as in ``NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4``).
+    Set ``INFER_DEQUANT_ON_LOAD=1`` to unpack them to ``dtype`` instead.
+
+    With ``quant`` set, dense tensors are packed as they arrive and the dense
+    copy is dropped immediately, so peak memory tracks the packed model plus
+    one shard rather than the full BF16 checkpoint.
     """
     model_dir = Path(model_dir)
     device = torch.device(device)
@@ -536,34 +585,118 @@ def load_weights(
     index = load_weight_index(model_dir)
     validate_name_map(config, index.keys())
 
+    # Identify any weight whose companion scale(s) sit in a different shard.
+    expected_aux: dict[str, set[str]] = {}
+    base_shards: dict[str, set[str]] = {}
+    for hf_name, shard_name in index.items():
+        aux = _quant_aux_role(hf_name)
+        if aux is not None:
+            base, role = aux
+            if base in index:
+                expected_aux.setdefault(base, set()).add(role)
+                base_shards.setdefault(base, {index[base]}).add(shard_name)
+    cross_shard: set[str] = {
+        base for base, seen in base_shards.items() if len(seen) > 1
+    }
+
+    keep_packed = os.environ.get("INFER_DEQUANT_ON_LOAD", "0") != "1"
     shards = _shard_paths(model_dir)
     state: dict[str, torch.Tensor] = {}
+    pending: dict[str, dict[str, torch.Tensor]] = {}
+
+    def _finalize(
+        hf_name: str,
+        tensor: torch.Tensor,
+        scale: torch.Tensor | None,
+        scale_2: torch.Tensor | None,
+    ) -> None:
+        if is_ignored_hf_name(hf_name, config):
+            return
+        engine_name = map_hf_name(hf_name, config)
+        if engine_name is None:
+            raise KeyError(f"unmapped HF tensor during load: {hf_name}")
+        if engine_name in state:
+            raise RuntimeError(f"name map collision on {engine_name}")
+        has_quant_meta = (
+            scale is not None
+            or scale_2 is not None
+            or str(tensor.dtype).startswith("torch.float8")
+            or (tensor.dtype == torch.uint8 and "fp8" in hf_name.lower())
+        )
+        if keep_packed and has_quant_meta:
+            qw = try_as_quant_weight(
+                engine_name,
+                tensor,
+                scale,
+                scale_2,
+                device=device,
+                compute_dtype=dtype,
+            )
+            if qw is not None:
+                state[engine_name] = qw  # type: ignore[assignment]
+                return
+        if has_quant_meta:
+            tensor = dequant_single(hf_name, tensor, scale, scale_2)
+        tensor = _maybe_transpose(engine_name, tensor, config)
+        state[engine_name] = _cast_one(engine_name, tensor, dtype, device)
+        if quant:
+            _pack_in_place(
+                state,
+                engine_name,
+                kind=quant,
+                group_size=quant_group,
+                min_numel=quant_min_numel,
+            )
+
     for i, shard in enumerate(shards, start=1):
         print(f"  shard {i}/{len(shards)} {shard.name}", flush=True)
         piece = load_file(str(shard), device="cpu")
-        piece = maybe_dequant_state(piece)
+        local_scales: dict[str, torch.Tensor] = {}
+        local_scales_2: dict[str, torch.Tensor] = {}
+        local_weights: list[tuple[str, torch.Tensor]] = []
+
         for hf_name, tensor in piece.items():
-            if is_quant_aux(hf_name) or is_ignored_hf_name(hf_name, config):
+            aux = _quant_aux_role(hf_name)
+            if aux is not None:
+                base, role = aux
+                if base in cross_shard:
+                    slot = pending.setdefault(base, {})
+                    slot[role] = tensor
+                    if "weight" in slot and expected_aux.get(base, set()).issubset(slot):
+                        ready = pending.pop(base)
+                        _finalize(base, ready["weight"], ready.get("scale"), ready.get("scale2"))
+                elif role == "scale":
+                    local_scales[base] = tensor
+                else:
+                    local_scales_2[base] = tensor
                 continue
-            engine_name = map_hf_name(hf_name, config)
-            if engine_name is None:
-                raise KeyError(f"unmapped HF tensor during load: {hf_name}")
-            if engine_name in state:
-                raise RuntimeError(f"name map collision on {engine_name}")
-            tensor = _maybe_transpose(engine_name, tensor, config)
-            state[engine_name] = _cast_one(engine_name, tensor, dtype, device)
-            if quant:
-                _pack_in_place(
-                    state,
-                    engine_name,
-                    kind=quant,
-                    group_size=quant_group,
-                    min_numel=quant_min_numel,
-                )
-        del piece
+            if is_quant_aux(hf_name):
+                continue
+            if hf_name in cross_shard:
+                slot = pending.setdefault(hf_name, {})
+                slot["weight"] = tensor
+                if expected_aux.get(hf_name, set()).issubset(slot):
+                    ready = pending.pop(hf_name)
+                    _finalize(hf_name, ready["weight"], ready.get("scale"), ready.get("scale2"))
+                continue
+            local_weights.append((hf_name, tensor))
+
+        for hf_name, tensor in local_weights:
+            _finalize(
+                hf_name,
+                tensor,
+                local_scales.get(hf_name),
+                local_scales_2.get(hf_name),
+            )
+        del local_weights, local_scales, local_scales_2, piece
         # One shard in, one chance to stop: the next shard needs about as much
         # room as the one just consumed.
         check_floor(f"shard {i}/{len(shards)}")
+
+    for hf_name, slot in list(pending.items()):
+        if "weight" in slot:
+            _finalize(hf_name, slot["weight"], slot.get("scale"), slot.get("scale2"))
+    pending.clear()
 
     validate_shapes(config, state)
     state = apply_tied_embeddings(config, state)

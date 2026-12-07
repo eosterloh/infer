@@ -142,11 +142,12 @@ class QuantWeight:
 
 
 def concat_quant_weights(parts: list[QuantWeight], *, free: bool = False) -> QuantWeight:
-    """Join same-shaped packed weights row-wise into one ``[sum N, K]`` weight.
+    """Join compatible packed weights row-wise into one ``[sum N, K]`` weight.
 
     Packing is per row and per group, so the bytes concatenate exactly — no
     re-encoding, no second dense copy. This is how independently packed MoE
-    experts become the single block the grouped GEMV indexes into. ``free``
+    experts become the single block the grouped GEMV indexes into, and how
+    shared-input projections (Q/K/V, gate/up) can fuse into one GEMV. ``free``
     releases each part as it is copied, for a streaming load.
     """
     if not parts:
@@ -156,34 +157,41 @@ def concat_quant_weights(parts: list[QuantWeight], *, free: bool = False) -> Qua
         if (
             part.kind != first.kind
             or part.in_features != first.in_features
-            or part.out_features != first.out_features
             or part.group_size != first.group_size
         ):
-            raise ValueError("expert blocks must be packed identically to concatenate")
+            raise ValueError("packed blocks must share kind, in_features, and group_size")
 
-    n = first.out_features
-    if first.channel_scale is not None:
-        channel = torch.cat([p.channel_scale.float() for p in parts])
-    elif first.kind == "nvfp4":
-        # NVFP4 folds each part's per-tensor global scale into a per-row scale,
-        # since the joined block can only carry one global.
+    uniform = all(part.out_features == first.out_features for part in parts)
+    total_out = sum(p.out_features for p in parts)
+    has_channel = any(p.channel_scale is not None for p in parts)
+    if has_channel or first.kind in ("nvfp4", "fp8"):
+        # Fold each part's per-tensor global scale into a per-row scale when
+        # parts carry distinct globals (NVFP4 weight_scale_2 or FP8 per-tensor).
         channel = torch.cat(
             [
-                torch.full(
-                    (n,), float(p.global_scale), dtype=torch.float32, device=p.device
+                p.channel_scale.float()
+                if p.channel_scale is not None
+                else torch.full(
+                    (p.out_features,),
+                    float(p.global_scale),
+                    dtype=torch.float32,
+                    device=p.device,
                 )
                 for p in parts
             ]
         )
+        global_scale = 1.0
     else:
         channel = None
+        global_scale = first.global_scale
 
     def join(field: str) -> torch.Tensor | None:
         if any(getattr(p, field) is None for p in parts):
             return None
         sample = getattr(first, field)
+        total_rows = sum(getattr(p, field).shape[0] for p in parts)
         out = torch.empty(
-            (sample.shape[0] * len(parts), *sample.shape[1:]),
+            (total_rows, *sample.shape[1:]),
             dtype=sample.dtype,
             device=sample.device,
         )
@@ -199,21 +207,21 @@ def concat_quant_weights(parts: list[QuantWeight], *, free: bool = False) -> Qua
                 # both the parts and the block.
                 setattr(part, field, None)
         return out
-    joined = QuantWeight(
+
+    return QuantWeight(
         kind=first.kind,
         qweight=join("qweight"),
         scales=join("scales"),
         zeros=join("zeros"),
         channel_scale=channel,
-        global_scale=first.global_scale,
-        out_features=n * len(parts),
+        global_scale=global_scale,
+        out_features=total_out,
         in_features=first.in_features,
         group_size=first.group_size,
         compute_dtype=first.compute_dtype,
-        experts=len(parts),
-        expert_cols=n,
+        experts=len(parts) if uniform else 1,
+        expert_cols=first.out_features if uniform else 0,
     )
-    return joined
 
 
 def python_dequantize(qw: QuantWeight) -> torch.Tensor:
