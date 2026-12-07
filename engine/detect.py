@@ -355,14 +355,17 @@ def detect_recipe_id(raw: dict[str, Any]) -> str:
 
 
 def detect_quant_flags(
-    raw: dict[str, Any], folder_name: str = ""
+    raw: dict[str, Any],
+    folder_name: str = "",
+    quant_config: dict[str, Any] | None = None,
 ) -> tuple[bool, bool, bool]:
-    """Return (nvfp4, fp8, mtp) advertised by config or directory name."""
+    """Return (nvfp4, fp8, mtp) advertised by config, hf_quant_config.json, or directory name."""
     name = folder_name.lower()
     quant = raw.get("quantization_config")
     quant_s = str(quant).lower() if quant is not None else ""
+    extra_s = str(quant_config).lower() if quant_config is not None else ""
     quant_method = str(raw.get("quant_method", "")).lower()
-    blob = f"{quant_s} {quant_method} {name}"
+    blob = f"{quant_s} {extra_s} {quant_method} {name}"
 
     nvfp4 = "nvfp4" in blob or "fp4" in blob
     fp8 = ("fp8" in blob and not nvfp4) or str(raw.get("torch_dtype", "")).lower() in {

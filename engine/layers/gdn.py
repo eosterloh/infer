@@ -247,8 +247,8 @@ def gated_delta_net(
         x = x * attention_mask[:, -s:, None].to(device=x.device, dtype=x.dtype)
 
     if f"{p}.gdn.in_proj_qkvz.weight" in weights:
-        mixed_qkvz = F.linear(x, weights[f"{p}.gdn.in_proj_qkvz.weight"])
-        mixed_ba = F.linear(x, weights[f"{p}.gdn.in_proj_ba.weight"])
+        mixed_qkvz = dense(x, weights[f"{p}.gdn.in_proj_qkvz.weight"])
+        mixed_ba = dense(x, weights[f"{p}.gdn.in_proj_ba.weight"])
         query, key, value, z, beta_raw, a_raw = _split_fused_qkvz_ba(
             mixed_qkvz, mixed_ba, n_k, n_v, dk, dv
         )
@@ -257,20 +257,20 @@ def gated_delta_net(
     elif f"{p}.gdn.q.weight" in weights:
         mixed = torch.cat(
             (
-                F.linear(x, weights[f"{p}.gdn.q.weight"]),
-                F.linear(x, weights[f"{p}.gdn.k.weight"]),
-                F.linear(x, weights[f"{p}.gdn.v.weight"]),
+                dense(x, weights[f"{p}.gdn.q.weight"]),
+                dense(x, weights[f"{p}.gdn.k.weight"]),
+                dense(x, weights[f"{p}.gdn.v.weight"]),
             ),
             dim=-1,
         )
-        z = F.linear(x, weights[f"{p}.gdn.in_proj_z.weight"]).view(b, s, n_v, dv)
-        beta_raw = F.linear(x, weights[f"{p}.gdn.in_proj_b.weight"])
-        a_raw = F.linear(x, weights[f"{p}.gdn.in_proj_a.weight"])
+        z = dense(x, weights[f"{p}.gdn.in_proj_z.weight"]).view(b, s, n_v, dv)
+        beta_raw = dense(x, weights[f"{p}.gdn.in_proj_b.weight"])
+        a_raw = dense(x, weights[f"{p}.gdn.in_proj_a.weight"])
     else:
-        mixed = F.linear(x, weights[f"{p}.gdn.in_proj_qkv.weight"])
-        z = F.linear(x, weights[f"{p}.gdn.in_proj_z.weight"]).view(b, s, n_v, dv)
-        beta_raw = F.linear(x, weights[f"{p}.gdn.in_proj_b.weight"])
-        a_raw = F.linear(x, weights[f"{p}.gdn.in_proj_a.weight"])
+        mixed = dense(x, weights[f"{p}.gdn.in_proj_qkv.weight"])
+        z = dense(x, weights[f"{p}.gdn.in_proj_z.weight"]).view(b, s, n_v, dv)
+        beta_raw = dense(x, weights[f"{p}.gdn.in_proj_b.weight"])
+        a_raw = dense(x, weights[f"{p}.gdn.in_proj_a.weight"])
     conv_w = weights[f"{p}.gdn.conv1d.weight"]
     a_log = weights[f"{p}.gdn.A_log"]
     dt_bias = weights[f"{p}.gdn.dt_bias"]
