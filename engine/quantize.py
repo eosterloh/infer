@@ -36,6 +36,17 @@ _PROJECTION_SUFFIXES = (
     ".mlp.gate_up.weight",
     ".mlp.c_fc.weight",
     ".mlp.c_proj.weight",
+    ".mamba.in_proj.weight",
+    ".mamba.out_proj.weight",
+    ".gdn.in_proj_qkv.weight",
+    ".gdn.in_proj_qkvz.weight",
+    ".gdn.in_proj_z.weight",
+    ".gdn.q.weight",
+    ".gdn.k.weight",
+    ".gdn.v.weight",
+    ".gdn.out_proj.weight",
+    ".moe.latent_down.weight",
+    ".moe.latent_up.weight",
 )
 
 # Per-expert tensors only. The stacked [E, N, K] variants and the packed
@@ -268,13 +279,25 @@ def stack_moe_experts(weights: dict[str, object]) -> dict[str, float]:
                 built = {}
                 break
             if isinstance(weights[by_index[0]], QuantWeight):
-                # Already packed by a streaming load: join the bytes directly.
                 parts = [weights[by_index[i]] for i in range(n_experts)]
+                first_q = parts[0]
+                if not all(
+                    isinstance(p, QuantWeight)
+                    and p.kind == first_q.kind
+                    and p.group_size == first_q.group_size
+                    for p in parts
+                ):
+                    built = {}
+                    break
+                # Already packed (streaming load or native ModelOpt checkpoint): join bytes directly.
                 built[field] = concat_quant_weights(parts, free=True)
                 del parts
                 for i in range(n_experts):
                     del weights[by_index[i]]
                 continue
+            if any(isinstance(weights[by_index[i]], QuantWeight) for i in range(n_experts)):
+                built = {}
+                break
             first = weights[by_index[0]]
             block = torch.empty(
                 (n_experts, *first.shape), dtype=first.dtype, device=first.device
