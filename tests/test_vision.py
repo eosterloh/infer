@@ -24,12 +24,26 @@ from engine.vision import (
 
 def test_qwen35_vision_rope_bfloat16_is_exact() -> None:
     position_ids = torch.arange(40).reshape(20, 2)
-    reference = Qwen3_5VisionRotaryEmbedding(36).to(dtype=torch.bfloat16)
-    frequencies = reference(position_ids)
-    embedding = torch.cat((frequencies, frequencies), dim=-1)
+    try:
+        reference = Qwen3_5VisionRotaryEmbedding(36).to(dtype=torch.bfloat16)
+    except AttributeError:
+        # transformers >= 5.27 takes Qwen3_5VisionConfig and computes axial RoPE in fp32.
+        cfg = Qwen3_5VisionConfig(hidden_size=144, num_heads=2)
+        reference = Qwen3_5VisionRotaryEmbedding(cfg)
+        ref_cos, ref_sin = reference(
+            torch.zeros(20, 144, dtype=torch.float32), position_ids
+        )
+        actual_cos, actual_sin = _vision_rope(
+            position_ids, 72, torch.device("cpu"), torch.float32
+        )
+        torch.testing.assert_close(actual_cos, ref_cos, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(actual_sin, ref_sin, atol=1e-6, rtol=1e-6)
+        return
     actual_cos, actual_sin = _vision_rope(
         position_ids, 72, torch.device("cpu"), torch.bfloat16
     )
+    frequencies = reference(position_ids)
+    embedding = torch.cat((frequencies, frequencies), dim=-1)
     assert torch.equal(actual_cos, embedding.cos())
     assert torch.equal(actual_sin, embedding.sin())
 

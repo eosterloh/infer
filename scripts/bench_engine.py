@@ -183,6 +183,15 @@ def main() -> int:
 
     prefill_s = statistics.median(prefill_times)
     decode_s = statistics.median(decode_times)
+    quant_label = args.quant
+    if quant_label is None and getattr(engine, "quantization", None):
+        caps = getattr(engine, "capabilities", None)
+        if caps is not None and getattr(caps, "nvfp4", False):
+            quant_label = "native_nvfp4"
+        elif caps is not None and getattr(caps, "fp8", False):
+            quant_label = "native_fp8"
+        else:
+            quant_label = "native"
     record = {
         "tag": args.tag,
         "git": _git_rev(),
@@ -191,7 +200,7 @@ def main() -> int:
         "model_dir": str(args.model),
         "recipe": model.config.recipe_id,
         "params": getattr(engine, "n_params", None),
-        "quant": args.quant,
+        "quant": quant_label,
         "graph": bool(args.graph),
         "kernels": kernels_loaded(),
         "dtype": str(model.dtype),

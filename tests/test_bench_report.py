@@ -300,3 +300,45 @@ def test_the_same_drift_at_the_same_precision_still_fails() -> None:
     new = _row([5, 6, 1, 2], [5, 6, 7, 8, 9], [9.5, 8.1, 7.2, 6.4, 5.1])
     _, bad = report._verdict(base, new)
     assert bad
+
+
+def test_profile_decode_counts_active_moe_expert_bytes_using_n_routed_experts() -> None:
+    """ModelConfig names the field n_routed_experts, not num_experts."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from engine.layers.moe import EXPERT_STACK_KEY
+
+    prof_spec = importlib.util.spec_from_file_location(
+        "profile_decode", ROOT / "scripts" / "profile_decode.py"
+    )
+    prof = importlib.util.module_from_spec(prof_spec)
+    prof_spec.loader.exec_module(prof)
+
+    cfg = SimpleNamespace(n_routed_experts=8, num_experts_per_tok=2)
+    unstacked = SimpleNamespace(
+        config=cfg,
+        weights={
+            "embed.weight": torch.zeros(16, 8, dtype=torch.bfloat16),
+            "lm_head.weight": torch.zeros(16, 8, dtype=torch.bfloat16),
+            **{
+                f"layers.0.moe.experts.{e}.up.weight": torch.zeros(4, 8, dtype=torch.bfloat16)
+                for e in range(8)
+            },
+        },
+    )
+    # lm_head (256B) + 2/8 of 8 experts (2 * 64B = 128B) = 384B (embed excluded)
+    assert prof._resident_weight_bytes(unstacked, None) == 256 + 128
+
+    stacked = SimpleNamespace(
+        config=cfg,
+        weights={
+            "embed.weight": torch.zeros(16, 8, dtype=torch.bfloat16),
+            "lm_head.weight": torch.zeros(16, 8, dtype=torch.bfloat16),
+            EXPERT_STACK_KEY: {
+                "layers.0.moe": {"up": torch.zeros(8, 4, 8, dtype=torch.bfloat16)}
+            },
+        },
+    )
+    assert prof._resident_weight_bytes(stacked, None) == 256 + 128

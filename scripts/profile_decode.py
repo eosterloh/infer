@@ -49,7 +49,9 @@ def _resident_weight_bytes(model, engine) -> int:
     """
     config = model.config
     experts_per_tok = int(getattr(config, "num_experts_per_tok", 0) or 0)
-    n_experts = int(getattr(config, "num_experts", 0) or 0)
+    n_experts = int(
+        getattr(config, "n_routed_experts", 0) or getattr(config, "num_experts", 0) or 0
+    )
     sparse = experts_per_tok / n_experts if experts_per_tok and n_experts else 1.0
 
     total = 0.0
@@ -100,6 +102,7 @@ def main() -> int:
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--top", type=int, default=18)
     p.add_argument("--quant", default=None, choices=["int4", "nvfp4", "fp8"])
+    p.add_argument("--graph", action="store_true", help="profile a captured CUDA graph decode step")
     p.add_argument(
         "--bandwidth-gbs",
         type=float,
@@ -130,6 +133,11 @@ def main() -> int:
                 "cap is 4 GB (--allow-large to override)"
             )
 
+    if args.graph:
+        import os
+
+        os.environ["INFER_CUDA_GRAPH"] = "1"
+
     engine = load_engine(args.model, device="cuda", quant=args.quant)
     model = engine.model
     vocab = int(model.config.vocab_size)
@@ -138,22 +146,43 @@ def main() -> int:
     cache = model.make_cache(batch_size=1, device=model.device, dtype=model.dtype)
     model.forward(tokens, cache=cache, logits_to_keep=1)
     step = torch.tensor([[1]], dtype=torch.long, device=model.device)
+
+    decoder = None
+    if args.graph:
+        from engine.graph import GraphDecoder
+
+        decoder = GraphDecoder.create(
+            model, cache, length=cache.seq_len(), budget=args.steps * 2 + 8
+        )
+        if decoder is not None and not decoder.capture(1):
+            decoder = None
+        if decoder is None:
+            raise SystemExit("graph capture failed; rerun without --graph")
+
+    def run_step() -> None:
+        if decoder is not None:
+            decoder.step()
+        else:
+            model.forward(step, cache=cache, logits_to_keep=1)
+
     for _ in range(4):
-        model.forward(step, cache=cache, logits_to_keep=1)
+        run_step()
     torch.cuda.synchronize()
 
     # CPU-side submit time vs total wall time: if they match, we are launch bound.
     t0 = time.perf_counter()
     for _ in range(args.steps):
-        model.forward(step, cache=cache, logits_to_keep=1)
+        run_step()
     t_submit = time.perf_counter() - t0
     torch.cuda.synchronize()
     t_total = time.perf_counter() - t0
 
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
         for _ in range(args.steps):
-            model.forward(step, cache=cache, logits_to_keep=1)
+            run_step()
         torch.cuda.synchronize()
+    if decoder is not None:
+        decoder.release()
 
     # The attribute was renamed across torch versions, and this script runs on
     # whatever the box has; a missing name should not cost the whole profile.
@@ -178,9 +207,13 @@ def main() -> int:
     ms = 1000 * t_total / args.steps
     floor_ms = 1000 * per_step / (args.bandwidth_gbs * 1e9)
 
+    quant_label = args.quant or (
+        "native" if getattr(engine, "quantization", None) else "none"
+    )
     print(f"model            {args.model.name}")
     print(f"layers           {model.config.num_hidden_layers}")
-    print(f"quant            {args.quant or 'none'}")
+    print(f"quant            {quant_label}")
+    print(f"graph            {bool(args.graph)}")
     print(f"steps            {args.steps}")
     print(f"cpu submit       {1000 * t_submit / args.steps:.3f} ms/step")
     print(f"wall total       {ms:.3f} ms/step")
