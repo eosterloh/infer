@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from engine.config import ModelConfig
-from engine.kernels import gated_rms_norm, mamba2_scan
+from engine.kernels import causal_conv1d_step, gated_rms_norm, mamba2_scan
 from engine.layers.linear import dense
 
 if TYPE_CHECKING:
@@ -118,12 +118,20 @@ def mamba2(
 
     if decode:
         assert cache is not None
-        conv_state = cache.update_conv_step(layer, bc)
-        # Depthwise FIR on the window: sum_k state[...,k] * w[...,k]
-        bc_out = torch.sum(conv_state * conv_w.squeeze(1), dim=-1)
-        if conv_b is not None:
-            bc_out = bc_out + conv_b
-        bc_out = F.silu(bc_out)[:, None, :]  # [B, 1, conv_dim]
+        assert cache.conv_states[layer] is not None
+        fused_conv = causal_conv1d_step(
+            bc[:, 0, :], cache.conv_states[layer], conv_w, conv_b, apply_silu=True
+        )
+        if fused_conv is not None:
+            cache.mark_mamba_ready(layer)
+            bc_out = fused_conv[:, None, :]
+        else:
+            conv_state = cache.update_conv_step(layer, bc)
+            # Depthwise FIR on the window: sum_k state[...,k] * w[...,k]
+            bc_out = torch.sum(conv_state * conv_w.squeeze(1), dim=-1)
+            if conv_b is not None:
+                bc_out = bc_out + conv_b
+            bc_out = F.silu(bc_out)[:, None, :]  # [B, 1, conv_dim]
     elif continuation:
         assert cache is not None
         previous = cache.conv_states[layer]

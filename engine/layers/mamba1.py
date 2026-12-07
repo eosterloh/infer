@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from engine.config import ModelConfig
+from engine.kernels import causal_conv1d_step
 from engine.layers.mamba2 import _depthwise_conv1d
 from engine.layers.norm import rms_norm
 
@@ -49,15 +50,27 @@ def mamba1(
     continuation = has_conv and was_ready and s > 1
     if decode:
         assert cache is not None
-        conv_state = cache.update_conv_step(layer, hidden_bc)
-        hidden_bc = torch.sum(conv_state * conv_w.squeeze(1), dim=-1)
-        if conv_b is not None:
-            hidden_bc = hidden_bc + conv_b
-        hidden_bc = hidden_bc[:, None, :]
-        if act == "silu":
-            hidden_bc = F.silu(hidden_bc)
+        assert cache.conv_states[layer] is not None
+        fused_conv = (
+            causal_conv1d_step(
+                hidden_bc[:, 0, :], cache.conv_states[layer], conv_w, conv_b, apply_silu=True
+            )
+            if act == "silu"
+            else None
+        )
+        if fused_conv is not None:
+            cache.mark_mamba_ready(layer)
+            hidden_bc = fused_conv[:, None, :]
         else:
-            hidden_bc = F.gelu(hidden_bc)
+            conv_state = cache.update_conv_step(layer, hidden_bc)
+            hidden_bc = torch.sum(conv_state * conv_w.squeeze(1), dim=-1)
+            if conv_b is not None:
+                hidden_bc = hidden_bc + conv_b
+            hidden_bc = hidden_bc[:, None, :]
+            if act == "silu":
+                hidden_bc = F.silu(hidden_bc)
+            else:
+                hidden_bc = F.gelu(hidden_bc)
     elif continuation:
         assert cache is not None
         previous = cache.conv_states[layer]
