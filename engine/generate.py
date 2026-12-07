@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import torch
@@ -48,6 +48,50 @@ def _sampling_params(
     return SamplingParams(temperature=temperature, top_k=top_k, top_p=top_p, seed=seed)
 
 
+class _StopMatcher:
+    """Hold back just enough tail characters to catch multi-token stop sequences."""
+
+    def __init__(self, sequences: Sequence[str] | None) -> None:
+        self.sequences = tuple(s for s in (sequences or ()) if s)
+        self._max_len = max((len(s) for s in self.sequences), default=0)
+        self._buf = ""
+        self.matched: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self.sequences)
+
+    def feed(self, piece: str) -> tuple[str, bool]:
+        if not self.sequences:
+            return piece, False
+        self._buf += piece
+        best_idx = -1
+        best_seq: str | None = None
+        for seq in self.sequences:
+            idx = self._buf.find(seq)
+            if idx != -1 and (best_idx == -1 or idx < best_idx):
+                best_idx = idx
+                best_seq = seq
+        if best_idx != -1:
+            out = self._buf[:best_idx]
+            self._buf = ""
+            self.matched = best_seq
+            return out, True
+        keep = self._max_len - 1
+        if keep <= 0:
+            out, self._buf = self._buf, ""
+            return out, False
+        if len(self._buf) <= keep:
+            return "", False
+        out = self._buf[:-keep]
+        self._buf = self._buf[-keep:]
+        return out, False
+
+    def flush(self) -> str:
+        out, self._buf = self._buf, ""
+        return out
+
+
 @torch.inference_mode()
 def generate_greedy(
     model: DecoderModel,
@@ -64,6 +108,9 @@ def generate_greedy(
     seed: int | None = None,
     json_schema: Any = None,
     stats: dict[str, int] | None = None,
+    stop: Sequence[str] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """Yield decoded text pieces. temperature <= 0 is greedy argmax.
 
@@ -75,6 +122,12 @@ def generate_greedy(
     soon as the value is complete. See engine/structured.py. With a schema,
     ``stats`` gets ``tokens`` and ``forced``: how many of them the budget
     chose instead of the model.
+
+    ``stop`` stops generation on any of the given strings (without emitting the
+    matched stop sequence). ``cancel`` is polled before prefill and before each
+    decode step; returning True aborts generation cleanly. ``meta`` receives
+    ``prompt_tokens``, ``completion_tokens``, ``finish_reason``, and
+    ``stop_sequence``.
     """
     params = _sampling_params(temperature, top_k, top_p, seed)
     generator = make_generator(params.seed, model.device)
@@ -88,6 +141,24 @@ def generate_greedy(
     if not ids:
         raise ValueError("prompt encoded to empty token list")
 
+    if meta is not None:
+        meta.update(
+            prompt_tokens=len(ids),
+            completion_tokens=0,
+            finish_reason="length",
+            stop_sequence=None,
+        )
+
+    def _cancelled() -> bool:
+        return cancel is not None and bool(cancel())
+
+    if max_new_tokens <= 0:
+        return
+    if _cancelled():
+        if meta is not None:
+            meta["finish_reason"] = "cancelled"
+        return
+
     device = model.device
     tokens = torch.tensor([ids], dtype=torch.long, device=device)
     eos_ids = _eos_id_set(model.config.eos_token_id)
@@ -100,12 +171,21 @@ def generate_greedy(
             stats.update(tokens=0, forced=0)
     gen_ids: list[int] = []
     prev = ""
+    stopper = _StopMatcher(stop)
 
-    def _emit(next_id: int) -> str:
+    def _emit(next_id: int) -> tuple[str, bool]:
         nonlocal prev
         gen_ids.append(next_id)
+        if meta is not None:
+            meta["completion_tokens"] = len(gen_ids)
         prev, piece = _delta_piece(tokenizer, gen_ids, prev)
-        return piece
+        if stopper.active and piece:
+            out, hit = stopper.feed(piece)
+            if hit and meta is not None:
+                meta["finish_reason"] = "stop"
+                meta["stop_sequence"] = stopper.matched
+            return out, hit
+        return piece, False
 
     def _pick(logits: torch.Tensor) -> int:
         if constraint is None:
@@ -124,6 +204,10 @@ def generate_greedy(
 
     if not use_cache:
         for _ in range(max_new_tokens):
+            if _cancelled():
+                if meta is not None:
+                    meta["finish_reason"] = "cancelled"
+                return
             logits = model.forward(tokens, cache=None, logits_to_keep=1)
             next_id = _pick(logits)
             tokens = torch.cat(
@@ -131,10 +215,21 @@ def generate_greedy(
                 dim=1,
             )
             if next_id in eos_ids:
+                if meta is not None:
+                    meta["finish_reason"] = "stop"
                 break
-            yield _emit(next_id)
+            out, hit = _emit(next_id)
+            if out or not stopper.active:
+                yield out
+            if hit:
+                return
             if _finished():
+                if meta is not None:
+                    meta["finish_reason"] = "stop"
                 break
+        tail = stopper.flush()
+        if tail:
+            yield tail
         return
 
     cache = model.make_cache(batch_size=1, device=device, dtype=model.dtype)
@@ -142,9 +237,20 @@ def generate_greedy(
     logits = model.forward(tokens, cache=cache, logits_to_keep=1)
     next_id = _pick(logits)
     if next_id in eos_ids:
+        if meta is not None:
+            meta["finish_reason"] = "stop"
         return
-    yield _emit(next_id)
+    out, hit = _emit(next_id)
+    if out or not stopper.active:
+        yield out
+    if hit:
+        return
     if _finished():
+        if meta is not None:
+            meta["finish_reason"] = "stop"
+        tail = stopper.flush()
+        if tail:
+            yield tail
         return
 
     remaining = max_new_tokens - 1
@@ -156,24 +262,53 @@ def generate_greedy(
             model, cache, length=cache.seq_len(), budget=remaining
         )
         if decoder is not None and decoder.capture(next_id):
-            while remaining > 0 and decoder.room():
-                next_id = decoder.step()
-                remaining -= 1
-                if next_id in eos_ids:
-                    decoder.release()
-                    return
-                yield _emit(next_id)
-            decoder.release()
+            try:
+                while remaining > 0 and decoder.room():
+                    if _cancelled():
+                        if meta is not None:
+                            meta["finish_reason"] = "cancelled"
+                        return
+                    next_id = decoder.step()
+                    remaining -= 1
+                    if next_id in eos_ids:
+                        if meta is not None:
+                            meta["finish_reason"] = "stop"
+                        tail = stopper.flush()
+                        if tail:
+                            yield tail
+                        return
+                    out, hit = _emit(next_id)
+                    if out or not stopper.active:
+                        yield out
+                    if hit:
+                        return
+            finally:
+                decoder.release()
 
     for _ in range(remaining):
+        if _cancelled():
+            if meta is not None:
+                meta["finish_reason"] = "cancelled"
+            return
         step = torch.tensor([[next_id]], dtype=torch.long, device=device)
         logits = model.forward(step, cache=cache, logits_to_keep=1)
         next_id = _pick(logits)
         if next_id in eos_ids:
+            if meta is not None:
+                meta["finish_reason"] = "stop"
             break
-        yield _emit(next_id)
+        out, hit = _emit(next_id)
+        if out or not stopper.active:
+            yield out
+        if hit:
+            return
         if _finished():
+            if meta is not None:
+                meta["finish_reason"] = "stop"
             break
+    tail = stopper.flush()
+    if tail:
+        yield tail
 
 
 def generate(
@@ -294,11 +429,14 @@ def generate_mtp_greedy(
     *,
     max_new_tokens: int = 32,
     num_speculative_tokens: int = 3,
+    add_special_tokens: bool = True,
     apply_chat_template: bool | None = None,
     enable_thinking: bool = False,
     stats: dict[str, int] | None = None,
     processor_inputs: dict[str, torch.Tensor] | None = None,
     vision_weights: dict[str, torch.Tensor] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """Lossless greedy native-MTP decode with batched target verification."""
     if num_speculative_tokens < 1:
@@ -317,7 +455,7 @@ def generate_mtp_greedy(
             apply_chat_template=apply_chat_template,
             enable_thinking=enable_thinking,
         )
-        ids = tokenizer.encode(text, add_special_tokens=not templated)
+        ids = tokenizer.encode(text, add_special_tokens=add_special_tokens and not templated)
         if not ids:
             return
         tokens = torch.tensor([ids], dtype=torch.long, device=device)
@@ -353,6 +491,18 @@ def generate_mtp_greedy(
         )
         prime_embeddings = prefill_embeddings[:, 1:]
         prefill_mask = batch.get("attention_mask")
+
+    if meta is not None:
+        meta.update(
+            prompt_tokens=int(tokens.shape[1]),
+            completion_tokens=0,
+            finish_reason="length",
+            stop_sequence=None,
+        )
+    if cancel is not None and cancel():
+        if meta is not None:
+            meta["finish_reason"] = "cancelled"
+        return
 
     target_cache = model.make_cache(batch_size=1, device=device, dtype=model.dtype)
     if not hasattr(target_cache, "begin_speculative"):
@@ -398,6 +548,8 @@ def generate_mtp_greedy(
     def emit(token_id: int) -> str:
         nonlocal decoded
         generated.append(token_id)
+        if meta is not None:
+            meta["completion_tokens"] = len(generated)
         decoded, piece = _delta_piece(tokenizer, generated, decoded)
         return piece
 
@@ -410,7 +562,13 @@ def generate_mtp_greedy(
         return pos[None].expand(3, 1, -1) + rope_delta.to(device).view(1, 1, 1)
 
     while len(generated) < max_new_tokens:
+        if cancel is not None and cancel():
+            if meta is not None:
+                meta["finish_reason"] = "cancelled"
+            return
         if seed in eos_ids:
+            if meta is not None:
+                meta["finish_reason"] = "stop"
             return
 
         remaining = max_new_tokens - len(generated)
@@ -480,6 +638,8 @@ def generate_mtp_greedy(
 
         for token_id in round_tokens:
             if token_id in eos_ids:
+                if meta is not None:
+                    meta["finish_reason"] = "stop"
                 return
             yield emit(token_id)
             if len(generated) == max_new_tokens:

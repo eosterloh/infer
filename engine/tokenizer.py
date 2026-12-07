@@ -84,15 +84,19 @@ class Tokenizer:
     def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
+    @property
+    def chat_template(self) -> Any:
+        return getattr(self._tok, "chat_template", None)
+
     def has_chat_template(self) -> bool:
-        return bool(getattr(self._tok, "chat_template", None))
+        return bool(self.chat_template)
 
     def looks_templated(self, prompt: str) -> bool:
         return any(m in prompt for m in _TEMPLATE_MARKERS)
 
     def apply_chat_template(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         add_generation_prompt: bool = True,
         **kwargs: Any,
     ) -> str:

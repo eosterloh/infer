@@ -254,6 +254,7 @@ class Engine:
         prompt: str,
         *,
         max_new_tokens: int = 32,
+        add_special_tokens: bool = True,
         use_cache: bool = True,
         apply_chat_template: bool | None = None,
         enable_thinking: bool = False,
@@ -263,6 +264,9 @@ class Engine:
         top_p: float | None = None,
         seed: int | None = None,
         json_schema: Any = None,
+        stop: Any = None,
+        cancel: Any = None,
+        meta: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         _check_structured(json_schema, num_speculative_tokens, enable_thinking)
         self.last_json_stats = None if json_schema is None else {}
@@ -279,9 +283,12 @@ class Engine:
                 prompt,
                 max_new_tokens=max_new_tokens,
                 num_speculative_tokens=num_speculative_tokens,
+                add_special_tokens=add_special_tokens,
                 apply_chat_template=apply_chat_template,
                 enable_thinking=enable_thinking,
                 stats=self.last_mtp_stats,
+                cancel=cancel,
+                meta=meta,
             )
             return
         yield from generate_greedy(
@@ -289,6 +296,7 @@ class Engine:
             self.tokenizer,
             prompt,
             max_new_tokens=max_new_tokens,
+            add_special_tokens=add_special_tokens,
             use_cache=use_cache,
             apply_chat_template=apply_chat_template,
             enable_thinking=enable_thinking,
@@ -298,6 +306,9 @@ class Engine:
             seed=seed,
             json_schema=json_schema,
             stats=self.last_json_stats,
+            stop=stop,
+            cancel=cancel,
+            meta=meta,
         )
 
     def generate_messages(
