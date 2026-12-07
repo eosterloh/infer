@@ -98,6 +98,17 @@ def main() -> int:  # noqa: C901 - a flat list of independent checks
     except Exception as exc:
         failed("fused_add_rms_norm", exc)
 
+    try:
+        hidden, residual = x.clone(), torch.randn_like(x)
+        lb = torch.randn(h, device=DEV, dtype=DT)
+        want_res = (hidden.float() + residual.float()).to(DT)
+        ops.fused_add_layer_norm(hidden, residual, w, lb, 1e-5)
+        want_ln = F.layer_norm(want_res.float(), (h,), w.float(), lb.float(), 1e-5).to(DT)
+        check("fused_add_layer_norm", hidden, want_ln)
+        check("fused_add_layer_norm (residual)", residual, want_res)
+    except Exception as exc:
+        failed("fused_add_layer_norm", exc)
+
     gate = torch.randn(1, seq, h, device=DEV, dtype=DT)
     up = torch.randn(1, seq, h, device=DEV, dtype=DT)
     for act, ref in (
@@ -278,6 +289,20 @@ def main() -> int:  # noqa: C901 - a flat list of independent checks
         check("mamba2_scan (state)", state, ref_state, tol=5e-2)
     except Exception as exc:
         failed("mamba2_scan", exc)
+
+    try:
+        ch, ksz = 256, 4
+        cx = torch.randn(1, ch, device=DEV, dtype=DT)
+        cstate = torch.randn(1, ch, ksz, device=DEV, dtype=DT)
+        cw = torch.randn(ch, 1, ksz, device=DEV, dtype=DT) * 0.2
+        cb = torch.randn(ch, device=DEV, dtype=DT) * 0.1
+        ref_st = torch.cat((cstate[:, :, 1:], cx.unsqueeze(-1)), dim=-1)
+        want_c = F.silu((ref_st.float() * cw.squeeze(1).float()).sum(-1) + cb.float()).to(DT)
+        got_c = ops.causal_conv1d_step(cx, cstate, cw, cb, True)
+        check("causal_conv1d_step", got_c, want_c)
+        check("causal_conv1d_step (state)", cstate, ref_st)
+    except Exception as exc:
+        failed("causal_conv1d_step", exc)
 
     try:
         heads, kvh, hd, past = 8, 2, 128, 37

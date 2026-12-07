@@ -29,14 +29,17 @@ __device__ __forceinline__ float fp8_e4m3_to_float(uint32_t byte) {
 }
 
 // E2M1: 1 sign, 2 exponent (bias 1), 1 mantissa → {0, .5, 1, 1.5, 2, 3, 4, 6}.
+// 2x the eight magnitudes {0, 1, 2, 3, 4, 6, 8, 12} fit in one 32-bit constant
+// (0xC8643210), avoiding branches and variable shifts; callers fold the exact
+// 0.5f factor once into the block scale.
+__device__ __forceinline__ float fp4_e2m1_x2_to_float(uint32_t code) {
+  const uint32_t mag2 = (0xC8643210u >> ((code & 0x07u) << 2)) & 0x0Fu;
+  const int sign = static_cast<int>((code & 0x08u) << 28);
+  return __int_as_float(__float_as_int(static_cast<float>(mag2)) | sign);
+}
+
 __device__ __forceinline__ float fp4_e2m1_to_float(uint32_t code) {
-  const uint32_t mag = code & 0x07u;
-  const uint32_t exp = mag >> 1;
-  const float man = static_cast<float>(mag & 1u);
-  const float value =
-      (exp == 0u) ? (0.5f * man)
-                  : ((1.0f + 0.5f * man) * static_cast<float>(1u << (exp - 1u)));
-  return (code & 0x08u) ? -value : value;
+  return fp4_e2m1_x2_to_float(code) * 0.5f;
 }
 
 template <typename scalar_t>
@@ -45,7 +48,7 @@ __device__ __forceinline__ float to_f(scalar_t v) {
 }
 
 // Dequantize one lane's kPerLane weights of row `row` starting at column `k0`.
-// Shared by the dense and the grouped (MoE) GEMV so both read bits identically.
+// Shared by multi-row qgemv so all rows reuse the decoded weights.
 template <typename scalar_t, int KIND>
 __device__ __forceinline__ void dequant_lane(
     const uint8_t* __restrict__ wrow,
@@ -65,7 +68,7 @@ __device__ __forceinline__ void dequant_lane(
   scale_a = 1.0f;
   scale_b = 1.0f;
   zero = 0.0f;
-  if (KIND == kQuantFp8) {
+  if constexpr (KIND == kQuantFp8) {
     // One byte per weight, so kPerLane weights are two 16-byte loads.
     const uint4 lo = *reinterpret_cast<const uint4*>(wrow + k0);
     const uint4 hi = *reinterpret_cast<const uint4*>(wrow + k0 + 16);
@@ -83,7 +86,7 @@ __device__ __forceinline__ void dequant_lane(
   }
   const uint4 raw = *reinterpret_cast<const uint4*>(wrow + (k0 >> 1));
   const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-  if (KIND == kQuantInt4) {
+  if constexpr (KIND == kQuantInt4) {
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
 #pragma unroll
@@ -95,28 +98,29 @@ __device__ __forceinline__ void dequant_lane(
     scale_a = scale_b = to_f(scales[g]);
     zero = zeros ? to_f(zeros[g]) : 0.0f;
     return;
-  }
+  } else {
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
+    for (int w = 0; w < 4; ++w) {
 #pragma unroll
-    for (int nib = 0; nib < 8; ++nib) {
-      wq[w * 8 + nib] = fp4_e2m1_to_float((words[w] >> (nib * 4)) & 0xFu);
+      for (int nib = 0; nib < 8; ++nib) {
+        wq[w * 8 + nib] = fp4_e2m1_x2_to_float((words[w] >> (nib * 4)) & 0xFu);
+      }
     }
+    // NVFP4 keeps a 16-element block scale in FP8 plus one FP32 global (or per-row
+    // channel_scale on concatenated expert stacks). Fold 0.5f from x2 decode once.
+    const int64_t base = static_cast<int64_t>(row) * groups_per_row + k0 / group_size;
+    const float gs = 0.5f * (channel_scale ? channel_scale[row] : global_scale);
+    scale_a = fp8_e4m3_to_float(scales_u8[base]) * gs;
+    scale_b =
+        (group_size < kPerLane) ? fp8_e4m3_to_float(scales_u8[base + 1]) * gs : scale_a;
   }
-  // NVFP4 keeps a 16-element block scale in FP8 plus one FP32 global. A stack
-  // of concatenated experts carries one global per row instead, which is what
-  // lets independently packed blocks be joined without re-encoding.
-  const int64_t base = static_cast<int64_t>(row) * groups_per_row + k0 / group_size;
-  const float gs = channel_scale ? channel_scale[row] : global_scale;
-  scale_a = fp8_e4m3_to_float(scales_u8[base]) * gs;
-  scale_b =
-      (group_size < kPerLane) ? fp8_e4m3_to_float(scales_u8[base + 1]) * gs : scale_a;
 }
 
 // Dot kPerLane dequantized weights against one activation slice. NVFP4 blocks
 // are 16 wide, so a lane spans two of them; the halves are a compile-time split
-// to keep the inner loop branch free.
-template <typename scalar_t, bool kSplit>
+// to keep the inner loop branch free, and zero-point accumulation compiles out
+// for NVFP4 and FP8.
+template <typename scalar_t, bool kSplit, bool kHasZero>
 __device__ __forceinline__ float lane_dot(
     const scalar_t* __restrict__ xr,
     const float (&wq)[kPerLane],
@@ -133,16 +137,111 @@ __device__ __forceinline__ float lane_dot(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const float xf = to_f(xv.v[i]);
-      part += wq[j * 8 + i] * xf;
-      xsum += xf;
+      part = fmaf(wq[j * 8 + i], xf, part);
+      if constexpr (kHasZero) {
+        xsum += xf;
+      }
     }
-    if (kSplit && j >= (kPerLane / 16)) {
-      dot_b += part;
+    if constexpr (kSplit) {
+      if (j >= (kPerLane / 16)) {
+        dot_b += part;
+      } else {
+        dot_a += part;
+      }
     } else {
       dot_a += part;
     }
   }
-  return scale_a * dot_a + (kSplit ? scale_b * dot_b : 0.0f) + zero * xsum;
+  if constexpr (kHasZero) {
+    return scale_a * dot_a + (kSplit ? scale_b * dot_b : 0.0f) + zero * xsum;
+  }
+  return scale_a * dot_a + (kSplit ? scale_b * dot_b : 0.0f);
+}
+
+// Single-row streamed dot product for batch-1 qgemv and MoE qmoe_gemv: decodes
+// 8 weights at a time straight into FMAs without staging float wq[32] in registers.
+template <typename scalar_t, int KIND>
+__device__ __forceinline__ float streamed_dot_1row(
+    const uint8_t* __restrict__ wrow,
+    const scalar_t* __restrict__ xr,
+    int k0,
+    int row,
+    const scalar_t* __restrict__ scales,
+    const uint8_t* __restrict__ scales_u8,
+    const scalar_t* __restrict__ zeros,
+    const float* __restrict__ channel_scale,
+    float global_scale,
+    int group_size,
+    int groups_per_row) {
+  if constexpr (KIND == kQuantFp8) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(wrow + k0);
+    const uint4 hi = *reinterpret_cast<const uint4*>(wrow + k0 + 16);
+    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const Vec<scalar_t, 8> xv = *reinterpret_cast<const Vec<scalar_t, 8>*>(xr + j * 8);
+      const uint32_t w0 = words[j * 2];
+      const uint32_t w1 = words[j * 2 + 1];
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        dot = fmaf(fp8_e4m3_to_float((w0 >> (b * 8)) & 0xFFu), to_f(xv.v[b]), dot);
+      }
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        dot = fmaf(fp8_e4m3_to_float((w1 >> (b * 8)) & 0xFFu), to_f(xv.v[b + 4]), dot);
+      }
+    }
+    const float scale = channel_scale ? channel_scale[row] : global_scale;
+    return scale * dot;
+  }
+
+  const uint4 raw = *reinterpret_cast<const uint4*>(wrow + (k0 >> 1));
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+
+  if constexpr (KIND == kQuantInt4) {
+    float dot = 0.0f;
+    float xsum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const Vec<scalar_t, 8> xv = *reinterpret_cast<const Vec<scalar_t, 8>*>(xr + j * 8);
+      const uint32_t w = words[j];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float xf = to_f(xv.v[i]);
+        dot = fmaf(static_cast<float>((w >> (i * 4)) & 0xFu), xf, dot);
+        xsum += xf;
+      }
+    }
+    const int64_t g = static_cast<int64_t>(row) * groups_per_row + k0 / group_size;
+    const float scale = to_f(scales[g]);
+    const float zero = zeros ? to_f(zeros[g]) : 0.0f;
+    return scale * dot + zero * xsum;
+  } else {
+    float dot_a = 0.0f;
+    float dot_b = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const Vec<scalar_t, 8> xv = *reinterpret_cast<const Vec<scalar_t, 8>*>(xr + j * 8);
+      const uint32_t w = words[j];
+      float part = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        part = fmaf(fp4_e2m1_x2_to_float((w >> (i * 4)) & 0xFu), to_f(xv.v[i]), part);
+      }
+      if (j < 2) {
+        dot_a += part;
+      } else {
+        dot_b += part;
+      }
+    }
+    const int64_t base = static_cast<int64_t>(row) * groups_per_row + k0 / group_size;
+    const float gs = 0.5f * (channel_scale ? channel_scale[row] : global_scale);
+    const float scale_a = fp8_e4m3_to_float(scales_u8[base]) * gs;
+    const float scale_b =
+        (group_size < kPerLane) ? fp8_e4m3_to_float(scales_u8[base + 1]) * gs : scale_a;
+    return scale_a * dot_a + scale_b * dot_b;
+  }
 }
 
 // One warp per output row. MMAX is the compile-time cap on rows of x handled in
@@ -170,16 +269,32 @@ __global__ void qgemv_kernel(
     return;
   }
 
+  const int64_t row_bytes = (KIND == kQuantFp8) ? k_dim : (k_dim / 2);
+  const uint8_t* wrow = qweight + static_cast<int64_t>(row) * row_bytes;
+  const int stride = kWarpSize * kPerLane;
+
+  if constexpr (MMAX == 1) {
+    float acc = 0.0f;
+    for (int k0 = lane * kPerLane; k0 < k_dim; k0 += stride) {
+      acc += streamed_dot_1row<scalar_t, KIND>(
+          wrow, x + k0, k0, row, scales, scales_u8, zeros, channel_scale,
+          global_scale, group_size, groups_per_row);
+    }
+    const float total = warp_reduce_sum(acc);
+    if (lane == 0) {
+      out[row] = static_cast<scalar_t>(total);
+    }
+    return;
+  }
+
   float acc[MMAX];
 #pragma unroll
   for (int i = 0; i < MMAX; ++i) {
     acc[i] = 0.0f;
   }
 
-  const int64_t row_bytes = (KIND == kQuantFp8) ? k_dim : (k_dim / 2);
-  const uint8_t* wrow = qweight + static_cast<int64_t>(row) * row_bytes;
-  const int stride = kWarpSize * kPerLane;
-
+  constexpr bool kSplit = (KIND == kQuantNvfp4);
+  constexpr bool kHasZero = (KIND == kQuantInt4);
   for (int k0 = lane * kPerLane; k0 < k_dim; k0 += stride) {
     float wq[kPerLane];
     float scale_a, scale_b, zero;
@@ -187,12 +302,11 @@ __global__ void qgemv_kernel(
         wrow, k0, row, scales, scales_u8, zeros, channel_scale, global_scale, group_size,
         groups_per_row, wq, scale_a, scale_b, zero);
 
-    constexpr bool kSplit = (KIND == kQuantNvfp4);
     for (int mi = 0; mi < MMAX; ++mi) {
       if (mi >= m_rows) {
         break;
       }
-      acc[mi] += lane_dot<scalar_t, kSplit>(
+      acc[mi] += lane_dot<scalar_t, kSplit, kHasZero>(
           x + static_cast<int64_t>(mi) * k_dim + k0, wq, scale_a, scale_b, zero);
     }
   }
@@ -242,16 +356,12 @@ __global__ void qmoe_gemv_kernel(
   const uint8_t* wrow = qweight + static_cast<int64_t>(row) * row_bytes;
   const scalar_t* xr = x + static_cast<int64_t>(x_row) * k_dim;
   const int stride = kWarpSize * kPerLane;
-  constexpr bool kSplit = (KIND == kQuantNvfp4);
 
   float acc = 0.0f;
   for (int k0 = lane * kPerLane; k0 < k_dim; k0 += stride) {
-    float wq[kPerLane];
-    float scale_a, scale_b, zero;
-    dequant_lane<scalar_t, KIND>(
-        wrow, k0, row, scales, scales_u8, zeros, channel_scale, global_scale, group_size,
-        groups_per_row, wq, scale_a, scale_b, zero);
-    acc += lane_dot<scalar_t, kSplit>(xr + k0, wq, scale_a, scale_b, zero);
+    acc += streamed_dot_1row<scalar_t, KIND>(
+        wrow, xr + k0, k0, row, scales, scales_u8, zeros, channel_scale,
+        global_scale, group_size, groups_per_row);
   }
   const float total = warp_reduce_sum(acc);
   if (lane == 0) {
@@ -322,9 +432,9 @@ __global__ void dequant_vec_kernel(
       } else {
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
-          value[i] = fp4_e2m1_to_float((word >> (i * 4)) & 0xFu);
+          value[i] = fp4_e2m1_x2_to_float((word >> (i * 4)) & 0xFu);
         }
-        scale = fp8_e4m3_to_float(scales_u8[g]) *
+        scale = 0.5f * fp8_e4m3_to_float(scales_u8[g]) *
                 (channel_scale ? channel_scale[row] : global_scale);
       }
     }

@@ -156,6 +156,65 @@ __global__ void fused_add_rms_norm_scalar_kernel(
 // The variance is per group, but the scale is per channel: Nemotron-H's eight
 // groups share one `inter`-wide norm weight, so the weight has its own group
 // index. `weight_groups == 1` is the case where every group scales alike.
+// Vectorized single-pass gated RMS norm: reads x and gate once with 16-byte
+// loads and evaluates silu(gate) once per element, caching results in registers.
+template <typename T, int VEC, int MAX_VEC_PER_THREAD, bool GATE_FIRST>
+__global__ void gated_rms_norm_cached_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ gate,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
+    int group,
+    int weight_groups,
+    float eps) {
+  using V = Vec<T, VEC>;
+  const int64_t row = blockIdx.x;
+  const int vectors = group / VEC;
+  const V* __restrict__ xv = reinterpret_cast<const V*>(x + row * group);
+  const V* __restrict__ gv = reinterpret_cast<const V*>(gate + row * group);
+  const V* __restrict__ wv = reinterpret_cast<const V*>(
+      weight + (weight_groups > 1 ? (row % weight_groups) * group : 0));
+  V* __restrict__ ov = reinterpret_cast<V*>(out + row * group);
+
+  float val_c[MAX_VEC_PER_THREAD][VEC];
+  float g_c[MAX_VEC_PER_THREAD][VEC];
+  float acc = 0.0f;
+  int slot = 0;
+  for (int i = threadIdx.x; i < vectors; i += blockDim.x, ++slot) {
+    const V xr = xv[i];
+    const V gr = gv[i];
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      const float xf = static_cast<float>(xr.v[j]);
+      const float gf = silu(static_cast<float>(gr.v[j]));
+      if constexpr (GATE_FIRST) {
+        const float v = xf * gf;
+        val_c[slot][j] = v;
+        acc = fmaf(v, v, acc);
+      } else {
+        val_c[slot][j] = xf;
+        g_c[slot][j] = gf;
+        acc = fmaf(xf, xf, acc);
+      }
+    }
+  }
+  const float inv = rsqrtf(block_reduce_sum(acc) / static_cast<float>(group) + eps);
+  slot = 0;
+  for (int i = threadIdx.x; i < vectors; i += blockDim.x, ++slot) {
+    const V wr = wv[i];
+    V out_v;
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) {
+      float y = val_c[slot][j] * inv * static_cast<float>(wr.v[j]);
+      if constexpr (!GATE_FIRST) {
+        y *= g_c[slot][j];
+      }
+      out_v.v[j] = static_cast<T>(y);
+    }
+    ov[i] = out_v;
+  }
+}
+
 template <typename T>
 __global__ void gated_rms_norm_kernel(
     const T* __restrict__ x,
@@ -195,6 +254,43 @@ __global__ void gated_rms_norm_kernel(
   }
 }
 
+template <typename T, int VEC>
+static void launch_gated_rms_norm(
+    const at::Tensor& input,
+    const at::Tensor& g,
+    const at::Tensor& w,
+    at::Tensor& out,
+    int64_t rows,
+    int group,
+    int weight_groups,
+    float eps_f,
+    bool gate_first,
+    cudaStream_t stream) {
+  const T* x_ptr = input.data_ptr<T>();
+  const T* g_ptr = g.data_ptr<T>();
+  const T* w_ptr = w.data_ptr<T>();
+  T* o_ptr = out.data_ptr<T>();
+  if (vectorizable(input, group, VEC) && vectorizable(g, group, VEC) &&
+      vectorizable(w, group, VEC) && vectorizable(out, group, VEC)) {
+    const int vectors = group / VEC;
+    const int threads = threads_for(vectors);
+    const int per_thread = (vectors + threads - 1) / threads;
+    if (per_thread <= 2) {
+      if (gate_first) {
+        gated_rms_norm_cached_kernel<T, VEC, 2, true><<<rows, threads, 0, stream>>>(
+            x_ptr, g_ptr, w_ptr, o_ptr, group, weight_groups, eps_f);
+      } else {
+        gated_rms_norm_cached_kernel<T, VEC, 2, false><<<rows, threads, 0, stream>>>(
+            x_ptr, g_ptr, w_ptr, o_ptr, group, weight_groups, eps_f);
+      }
+      return;
+    }
+  }
+  const int threads = threads_for(group);
+  gated_rms_norm_kernel<T><<<rows, threads, 0, stream>>>(
+      x_ptr, g_ptr, w_ptr, o_ptr, group, weight_groups, eps_f, gate_first);
+}
+
 at::Tensor gated_rms_norm_cuda(
     const at::Tensor& x,
     const at::Tensor& gate,
@@ -219,31 +315,24 @@ at::Tensor gated_rms_norm_cuda(
   if (rows == 0) {
     return out;
   }
-  const int threads = threads_for(static_cast<int>(group));
   auto stream = at::cuda::getCurrentCUDAStream();
+  const int grp = static_cast<int>(group);
+  const int wgrps = static_cast<int>(weight_groups);
+  const float eps_f = static_cast<float>(eps);
   AT_DISPATCH_SWITCH(
       input.scalar_type(),
       "gated_rms_norm_cuda",
       AT_DISPATCH_CASE(at::kBFloat16, [&] {
-        using T = at::BFloat16;
-        gated_rms_norm_kernel<T><<<rows, threads, 0, stream>>>(
-            input.data_ptr<T>(), g.data_ptr<T>(), w.data_ptr<T>(), out.data_ptr<T>(),
-            static_cast<int>(group), static_cast<int>(weight_groups),
-            static_cast<float>(eps), gate_first);
+        launch_gated_rms_norm<at::BFloat16, 8>(
+            input, g, w, out, rows, grp, wgrps, eps_f, gate_first, stream);
       })
       AT_DISPATCH_CASE(at::kHalf, [&] {
-        using T = at::Half;
-        gated_rms_norm_kernel<T><<<rows, threads, 0, stream>>>(
-            input.data_ptr<T>(), g.data_ptr<T>(), w.data_ptr<T>(), out.data_ptr<T>(),
-            static_cast<int>(group), static_cast<int>(weight_groups),
-            static_cast<float>(eps), gate_first);
+        launch_gated_rms_norm<at::Half, 8>(
+            input, g, w, out, rows, grp, wgrps, eps_f, gate_first, stream);
       })
       AT_DISPATCH_CASE(at::kFloat, [&] {
-        using T = float;
-        gated_rms_norm_kernel<T><<<rows, threads, 0, stream>>>(
-            input.data_ptr<T>(), g.data_ptr<T>(), w.data_ptr<T>(), out.data_ptr<T>(),
-            static_cast<int>(group), static_cast<int>(weight_groups),
-            static_cast<float>(eps), gate_first);
+        launch_gated_rms_norm<float, 4>(
+            input, g, w, out, rows, grp, wgrps, eps_f, gate_first, stream);
       }));
   AT_CUDA_CHECK(cudaGetLastError());
   return out;
