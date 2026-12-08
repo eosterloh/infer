@@ -77,6 +77,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use native MTP with this many speculative tokens per verify step",
     )
     p.add_argument(
+        "--draft-worker",
+        default=None,
+        help="External pixel-draft-server endpoint host:port[@adb_serial] for speculative decode",
+    )
+    p.add_argument(
+        "--draft-tokens",
+        type=int,
+        default=4,
+        help="Draft tokens per speculation round when --draft-worker is set (default: 4)",
+    )
+    p.add_argument(
+        "--thermal-limit",
+        type=float,
+        default=45.0,
+        help="Battery temperature ceiling (C) above which a phone draft worker pauses (default: 45.0)",
+    )
+    p.add_argument(
         "--temperature",
         type=float,
         default=0.0,
@@ -153,6 +170,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"json_schema={json.dumps(schema)}")
     use_cache = not args.no_cache
     apply_tmpl = False if args.raw_prompt else None
+    spec_tokens = args.mtp_draft_tokens
+    if args.draft_worker:
+        from engine.pixel_worker import DraftWorkerClient, parse_endpoint_with_serial
+
+        ep, serial = parse_endpoint_with_serial(args.draft_worker)
+        eng.draft_worker = DraftWorkerClient.from_endpoint(
+            ep,
+            adb_serial=serial,
+            max_battery_temp_c=args.thermal_limit,
+        )
+        spec_tokens = args.draft_tokens
+        print(f"draft_worker={ep} draft_tokens={spec_tokens} thermal_limit={args.thermal_limit}C")
     print(f"use_cache={use_cache}")
     print(f"apply_chat_template={not args.raw_prompt}")
     print("generate:", end="", flush=True)
@@ -163,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         use_cache=use_cache,
         apply_chat_template=apply_tmpl,
         enable_thinking=args.enable_thinking,
-        num_speculative_tokens=args.mtp_draft_tokens,
+        num_speculative_tokens=spec_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
@@ -186,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"json_stats={json.dumps(eng.last_json_stats, sort_keys=True)}")
     if eng.last_mtp_stats is not None:
         print(f"mtp_stats={json.dumps(eng.last_mtp_stats, sort_keys=True)}")
+    if eng.last_spec_stats is not None:
+        print(f"spec_stats={json.dumps(eng.last_spec_stats, sort_keys=True)}")
     print("generate_ok=true")
     return 0
 

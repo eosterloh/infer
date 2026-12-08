@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+import threading
+import time
 from typing import Any
 
 import torch
@@ -10,6 +12,7 @@ import torch
 from engine.graph import GraphDecoder
 from engine.model import DecoderModel
 from engine.mtp import NativeMTP
+from engine.pixel_worker import DraftWorkerError, ExternalDraftProposer
 from engine.sample import SamplingParams, make_generator, select_next_id
 from engine.structured import json_constraint
 from engine.tokenizer import Tokenizer
@@ -644,3 +647,259 @@ def generate_mtp_greedy(
             yield emit(token_id)
             if len(generated) == max_new_tokens:
                 return
+
+
+@torch.inference_mode()
+def generate_external_speculative_greedy(
+    model: DecoderModel,
+    draft_worker: ExternalDraftProposer,
+    tokenizer: Tokenizer,
+    prompt: str,
+    *,
+    max_new_tokens: int = 32,
+    num_speculative_tokens: int = 4,
+    add_special_tokens: bool = True,
+    apply_chat_template: bool | None = None,
+    enable_thinking: bool = False,
+    stop: Sequence[str] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    meta: dict[str, Any] | None = None,
+    stats: dict[str, Any] | None = None,
+) -> Iterator[str]:
+    """Lossless greedy speculative decode using an external draft worker (e.g. Pixel over USB).
+
+    Pipelined prefill resets the remote draft worker concurrently with Spark target
+    prefill. Each speculation round uses one ``STEP`` round-trip and verifies all
+    ``k + 1`` tokens in a single batched target forward pass via transactional
+    ``begin_speculative`` / ``commit_speculative`` / ``finish_speculative``.
+
+    If the draft worker becomes unavailable (disconnect or thermal pause >= 45 C),
+    generation degrades seamlessly to target-only greedy decode with exact parity.
+    """
+    if num_speculative_tokens < 1:
+        raise ValueError("num_speculative_tokens must be >= 1")
+
+    text, templated = tokenizer.format_for_generate(
+        prompt,
+        apply_chat_template=apply_chat_template,
+        enable_thinking=enable_thinking,
+    )
+    add_bos = add_special_tokens and not templated
+    ids = tokenizer.encode(text, add_special_tokens=add_bos)
+    if not ids:
+        raise ValueError("prompt encoded to empty token list")
+
+    if meta is not None:
+        meta.update(
+            prompt_tokens=len(ids),
+            completion_tokens=0,
+            finish_reason="length",
+            stop_sequence=None,
+        )
+    if stats is not None:
+        stats.update(
+            rounds=0,
+            drafted=0,
+            accepted=0,
+            fallback_steps=0,
+            target_prefill_ms=0.0,
+            draft_reset_ms=0.0,
+            draft_ms=0.0,
+            verify_ms=0.0,
+            rtt_ms=0.0,
+        )
+
+    def _cancelled() -> bool:
+        return cancel is not None and bool(cancel())
+
+    if max_new_tokens <= 0:
+        return
+    if _cancelled():
+        if meta is not None:
+            meta["finish_reason"] = "cancelled"
+        return
+
+    device = model.device
+    tokens = torch.tensor([ids], dtype=torch.long, device=device)
+    eos_ids = _eos_id_set(model.config.eos_token_id)
+    target_cache = model.make_cache(batch_size=1, device=device, dtype=model.dtype)
+    if not hasattr(target_cache, "begin_speculative"):
+        raise TypeError("external speculative decode requires a transactional target cache")
+
+    # Pipeline draft prompt prefill concurrently with target prefill on Spark.
+    draft_ready = False
+    draft_reset_ms = 0.0
+    reset_err: list[Exception] = []
+
+    def _run_reset() -> None:
+        nonlocal draft_ready, draft_reset_ms
+        try:
+            if draft_worker.is_available():
+                draft_reset_ms = float(draft_worker.reset(ids))
+                draft_ready = True
+        except Exception as exc:
+            reset_err.append(exc)
+            draft_ready = False
+
+    reset_thread = threading.Thread(target=_run_reset, daemon=True)
+    reset_thread.start()
+
+    t_pf0 = time.perf_counter()
+    logits = model.forward(tokens, cache=target_cache, logits_to_keep=1)
+    assert isinstance(logits, torch.Tensor)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    target_prefill_ms = (time.perf_counter() - t_pf0) * 1000.0
+    seed = int(torch.argmax(logits[0, -1]).item())
+
+    reset_thread.join()
+    if stats is not None:
+        stats["target_prefill_ms"] = round(target_prefill_ms, 3)
+        stats["draft_reset_ms"] = round(draft_reset_ms, 3)
+
+    gen_ids: list[int] = []
+    prev = ""
+    stopper = _StopMatcher(stop)
+
+    def _emit(next_id: int) -> tuple[str, bool]:
+        nonlocal prev
+        gen_ids.append(next_id)
+        if meta is not None:
+            meta["completion_tokens"] = len(gen_ids)
+        prev, piece = _delta_piece(tokenizer, gen_ids, prev)
+        if stopper.active and piece:
+            out, hit = stopper.feed(piece)
+            if hit and meta is not None:
+                meta["finish_reason"] = "stop"
+                meta["stop_sequence"] = stopper.matched
+            return out, hit
+        return piece, False
+
+    # Emit first target token immediately (no extra TTFT latency from drafting).
+    if seed in eos_ids:
+        if meta is not None:
+            meta["finish_reason"] = "stop"
+        return
+    out, hit = _emit(seed)
+    if out or not stopper.active:
+        yield out
+    if hit or len(gen_ids) >= max_new_tokens:
+        tail = stopper.flush()
+        if tail:
+            yield tail
+        return
+
+    # Draft sync state: before each STEP, keep_pos is the exact KV length to retain
+    # on the draft server, and draft_inputs are the 1 or 2 tokens to feed before drafting.
+    draft_keep_pos = len(ids)
+    draft_inputs: list[int] = [seed]
+
+    while len(gen_ids) < max_new_tokens:
+        if _cancelled():
+            if meta is not None:
+                meta["finish_reason"] = "cancelled"
+            return
+
+        remaining = max_new_tokens - len(gen_ids)
+        can_spec = (
+            draft_ready
+            and remaining >= 2
+            and draft_worker.is_available()
+        )
+
+        if not can_spec:
+            step = torch.tensor([[seed]], dtype=torch.long, device=device)
+            logits = model.forward(step, cache=target_cache, logits_to_keep=1)
+            assert isinstance(logits, torch.Tensor)
+            next_id = int(torch.argmax(logits[0, -1]).item())
+            if stats is not None:
+                stats["fallback_steps"] += 1
+            if next_id in eos_ids:
+                if meta is not None:
+                    meta["finish_reason"] = "stop"
+                break
+            out, hit = _emit(next_id)
+            if out or not stopper.active:
+                yield out
+            if hit:
+                return
+            seed = next_id
+            # Draft KV is now out of sync after target-only steps; stay in fallback for this request.
+            draft_ready = False
+            continue
+
+        k = min(num_speculative_tokens, remaining - 1)
+        try:
+            drafts, d_ms, rtt_ms = draft_worker.step(draft_keep_pos, k, draft_inputs)
+        except (DraftWorkerError, OSError, RuntimeError):
+            draft_ready = False
+            continue
+
+        if len(drafts) != k:
+            draft_ready = False
+            continue
+
+        cur_pos = target_cache.seq_len()
+        target_cache.begin_speculative()  # type: ignore[union-attr]
+        verify_ids = torch.tensor([[seed, *drafts]], dtype=torch.long, device=device)
+        t_v0 = time.perf_counter()
+        try:
+            verify_logits = model.forward(verify_ids, cache=target_cache)
+        except Exception:
+            target_cache.cancel_speculative()  # type: ignore[union-attr]
+            raise
+        assert isinstance(verify_logits, torch.Tensor)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        v_ms = (time.perf_counter() - t_v0) * 1000.0
+
+        target_next = torch.argmax(verify_logits[0], dim=-1).tolist()
+        accepted = 0
+        while accepted < k and drafts[accepted] == int(target_next[accepted]):
+            accepted += 1
+
+        if stats is not None:
+            stats["rounds"] += 1
+            stats["drafted"] += k
+            stats["accepted"] += accepted
+            stats["draft_ms"] = round(stats["draft_ms"] + d_ms, 3)
+            stats["verify_ms"] = round(stats["verify_ms"] + v_ms, 3)
+            stats["rtt_ms"] = round(stats["rtt_ms"] + rtt_ms, 3)
+
+        if accepted == k:
+            next_seed = int(target_next[k])
+            target_cache.finish_speculative()  # type: ignore[union-attr]
+            # Draft KV currently holds [0 .. cur_pos + k - 1] (through drafts[k - 2]);
+            # next STEP feeds [drafts[k - 1], next_seed] starting at cur_pos + k.
+            draft_keep_pos = cur_pos + k
+            draft_inputs = [drafts[-1], next_seed]
+        else:
+            next_seed = int(target_next[accepted])
+            target_cache.commit_speculative(1 + accepted)  # type: ignore[union-attr]
+            # Draft KV already holds [0 .. cur_pos + accepted] (= prompt + seed + drafts[:accepted]);
+            # next STEP truncates to cur_pos + 1 + accepted and feeds [next_seed].
+            draft_keep_pos = cur_pos + 1 + accepted
+            draft_inputs = [next_seed]
+
+        new_tokens = [*drafts[:accepted], next_seed]
+        for tok in new_tokens:
+            if tok in eos_ids:
+                if meta is not None:
+                    meta["finish_reason"] = "stop"
+                tail = stopper.flush()
+                if tail:
+                    yield tail
+                return
+            out, hit = _emit(tok)
+            if out or not stopper.active:
+                yield out
+            if hit:
+                return
+            if len(gen_ids) >= max_new_tokens:
+                break
+
+        seed = next_seed
+
+    tail = stopper.flush()
+    if tail:
+        yield tail

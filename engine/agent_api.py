@@ -26,12 +26,14 @@ from engine.detect import (
     detect_vision_family,
 )
 from engine.generate import (
+    generate_external_speculative_greedy,
     generate_greedy,
     generate_mtp_greedy,
     generate_multimodal_greedy,
 )
 from engine.model import DecoderModel
 from engine.mtp import NativeMTP, build_mtp
+from engine.pixel_worker import ExternalDraftProposer
 from engine.schedule import FfnKind, MixerKind
 from engine.structured import StructuredOutputError
 from engine.tokenizer import Tokenizer
@@ -162,7 +164,9 @@ class Engine:
     vision_weights: dict[str, torch.Tensor] | None = None
     processor: Any | None = None
     mtp: NativeMTP | None = None
+    draft_worker: ExternalDraftProposer | None = None
     last_mtp_stats: dict[str, int] | None = None
+    last_spec_stats: dict[str, Any] | None = None
     last_json_stats: dict[str, int] | None = None
     quantization: dict[str, float] | None = None
 
@@ -175,6 +179,7 @@ class Engine:
         apply_chat_template: bool | None = None,
         enable_thinking: bool = False,
         num_speculative_tokens: int = 0,
+        draft_worker: ExternalDraftProposer | None = None,
         temperature: float = 0.0,
         top_k: int | None = None,
         top_p: float | None = None,
@@ -189,11 +194,27 @@ class Engine:
         """
         _check_structured(json_schema, num_speculative_tokens, enable_thinking)
         self.last_json_stats = None if json_schema is None else {}
+        active_draft = draft_worker if draft_worker is not None else self.draft_worker
         if num_speculative_tokens:
-            if self.mtp is None:
-                raise RuntimeError("this engine was not loaded with an MTP head")
             if temperature > 0:
-                raise ValueError("sampled MTP is not implemented; use temperature=0")
+                raise ValueError("sampled speculative decode is not implemented; use temperature=0")
+            if active_draft is not None:
+                self.last_spec_stats = {}
+                return "".join(
+                    generate_external_speculative_greedy(
+                        self.model,
+                        active_draft,
+                        self.tokenizer,
+                        prompt,
+                        max_new_tokens=max_new_tokens,
+                        num_speculative_tokens=num_speculative_tokens,
+                        apply_chat_template=apply_chat_template,
+                        enable_thinking=enable_thinking,
+                        stats=self.last_spec_stats,
+                    )
+                )
+            if self.mtp is None:
+                raise RuntimeError("this engine was not loaded with an MTP head or external draft worker")
             self.last_mtp_stats = {}
             return "".join(
                 generate_mtp_greedy(
@@ -259,6 +280,7 @@ class Engine:
         apply_chat_template: bool | None = None,
         enable_thinking: bool = False,
         num_speculative_tokens: int = 0,
+        draft_worker: ExternalDraftProposer | None = None,
         temperature: float = 0.0,
         top_k: int | None = None,
         top_p: float | None = None,
@@ -270,11 +292,30 @@ class Engine:
     ) -> Iterator[str]:
         _check_structured(json_schema, num_speculative_tokens, enable_thinking)
         self.last_json_stats = None if json_schema is None else {}
+        active_draft = draft_worker if draft_worker is not None else self.draft_worker
         if num_speculative_tokens:
-            if self.mtp is None:
-                raise RuntimeError("this engine was not loaded with an MTP head")
             if temperature > 0:
-                raise ValueError("sampled MTP is not implemented; use temperature=0")
+                raise ValueError("sampled speculative decode is not implemented; use temperature=0")
+            if active_draft is not None:
+                self.last_spec_stats = {}
+                yield from generate_external_speculative_greedy(
+                    self.model,
+                    active_draft,
+                    self.tokenizer,
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    num_speculative_tokens=num_speculative_tokens,
+                    add_special_tokens=add_special_tokens,
+                    apply_chat_template=apply_chat_template,
+                    enable_thinking=enable_thinking,
+                    stop=stop,
+                    cancel=cancel,
+                    meta=meta,
+                    stats=self.last_spec_stats,
+                )
+                return
+            if self.mtp is None:
+                raise RuntimeError("this engine was not loaded with an MTP head or external draft worker")
             self.last_mtp_stats = {}
             yield from generate_mtp_greedy(
                 self.model,
