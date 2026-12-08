@@ -38,6 +38,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol
 
+from engine.pixel_worker import (
+    DEFAULT_MAX_BATTERY_TEMP_C,
+    DraftWorkerClient,
+    HttpWorkerEndpoint,
+    WorkerPool,
+    parse_endpoint_with_serial,
+    parse_helper_spec,
+)
 from engine.structured import SchemaError, as_grammar
 from engine.tokenizer import Tokenizer
 from engine.tool_parse import StreamParser, parse_model_output, render_chat_prompt
@@ -84,11 +92,20 @@ class InferenceBackend(Protocol):
 class EngineBackend:
     """Adapter wrapping ``engine.agent_api.Engine`` for ``engine.serve``."""
 
-    def __init__(self, engine: Any, *, mtp_draft_tokens: int = 0) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        mtp_draft_tokens: int = 0,
+        draft_worker: DraftWorkerClient | None = None,
+        draft_tokens: int = 0,
+    ) -> None:
         self.engine = engine
         self.tokenizer: Tokenizer = engine.tokenizer
         self.max_context: int = int(engine.config.max_position_embeddings)
         self.mtp_draft_tokens = max(0, int(mtp_draft_tokens))
+        self.draft_worker = draft_worker
+        self.draft_tokens = max(0, int(draft_tokens))
 
     def stream_prompt(
         self,
@@ -105,17 +122,25 @@ class EngineBackend:
         cancel: Callable[[], bool] | None,
         meta: dict[str, Any],
     ) -> Iterator[str]:
-        use_mtp = (
-            self.mtp_draft_tokens
-            if (
-                self.mtp_draft_tokens > 0
-                and self.engine.mtp is not None
-                and temperature <= 0.0
-                and json_schema is None
-                and not stop
-            )
-            else 0
-        )
+        active_draft = None
+        spec_tokens = 0
+        if (
+            self.draft_worker is not None
+            and self.draft_tokens > 0
+            and temperature <= 0.0
+            and json_schema is None
+            and self.draft_worker.is_available()
+        ):
+            active_draft = self.draft_worker
+            spec_tokens = self.draft_tokens
+        elif (
+            self.mtp_draft_tokens > 0
+            and self.engine.mtp is not None
+            and temperature <= 0.0
+            and json_schema is None
+            and not stop
+        ):
+            spec_tokens = self.mtp_draft_tokens
         yield from self.engine.stream(
             prompt,
             max_new_tokens=max_new_tokens,
@@ -129,7 +154,8 @@ class EngineBackend:
             stop=stop or None,
             cancel=cancel,
             meta=meta,
-            num_speculative_tokens=use_mtp,
+            num_speculative_tokens=spec_tokens,
+            draft_worker=active_draft,
         )
 
 
@@ -149,6 +175,7 @@ class ServerConfig:
     max_body_bytes: int = 32 * 1024 * 1024
     enable_thinking: bool = False
     quiet: bool = False
+    worker_pool: WorkerPool | None = None
     created: int = field(default_factory=lambda: int(time.time()))
 
     @property
@@ -157,6 +184,10 @@ class ServerConfig:
         for alias in self.model_aliases:
             if alias and alias not in seen:
                 seen.append(alias)
+        if self.worker_pool is not None:
+            for helper_id in self.worker_pool.helper_model_ids:
+                if helper_id and helper_id not in seen:
+                    seen.append(helper_id)
         return seen
 
 
@@ -498,17 +529,16 @@ class InferRequestHandler(BaseHTTPRequestHandler):
         req_id = f"req_{uuid.uuid4().hex[:16]}"
         try:
             if path == "/health":
-                self._send_json(
-                    200,
-                    {
-                        "status": "ok",
-                        "model": self.server.config.model_id,
-                        "max_context": self.server.max_context,
-                        "max_tokens": self.server.config.max_tokens,
-                        "queue_depth": self.server.scheduler.queue_depth,
-                    },
-                    request_id=req_id,
-                )
+                health_payload: dict[str, Any] = {
+                    "status": "ok",
+                    "model": self.server.config.model_id,
+                    "max_context": self.server.max_context,
+                    "max_tokens": self.server.config.max_tokens,
+                    "queue_depth": self.server.scheduler.queue_depth,
+                }
+                if self.server.config.worker_pool is not None:
+                    health_payload["workers"] = self.server.config.worker_pool.snapshot()
+                self._send_json(200, health_payload, request_id=req_id)
                 return
 
             self._check_auth(path)
@@ -550,6 +580,11 @@ class InferRequestHandler(BaseHTTPRequestHandler):
         try:
             self._check_auth(path)
 
+            if path == "/v1/embeddings":
+                body = self._read_json_body()
+                self._handle_embeddings(body, request_id=req_id)
+                return
+
             if path == "/v1/messages/count_tokens":
                 body = self._read_json_body()
                 req = parse_anthropic_messages_request(body, self.server.config.model_id)
@@ -560,6 +595,9 @@ class InferRequestHandler(BaseHTTPRequestHandler):
             if path == "/v1/chat/completions":
                 body = self._read_json_body()
                 req = parse_chat_completions_request(body, self.server.config.model_id)
+                if self._should_route_helper(req.model):
+                    self._handle_helper_generation(req, request_id=req_id)
+                    return
                 self._handle_generation(req, path=path, request_id=req_id)
                 return
 
@@ -581,12 +619,18 @@ class InferRequestHandler(BaseHTTPRequestHandler):
                     self.server.config.model_id,
                     previous_messages=prev_msgs,
                 )
+                if self._should_route_helper(req.model):
+                    self._handle_helper_generation(req, request_id=req_id)
+                    return
                 self._handle_generation(req, path=path, request_id=req_id)
                 return
 
             if path == "/v1/messages":
                 body = self._read_json_body()
                 req = parse_anthropic_messages_request(body, self.server.config.model_id)
+                if self._should_route_helper(req.model):
+                    self._handle_helper_generation(req, request_id=req_id)
+                    return
                 self._handle_generation(req, path=path, request_id=req_id)
                 return
 
@@ -618,6 +662,181 @@ class InferRequestHandler(BaseHTTPRequestHandler):
                 path=path,
                 request_id=req_id,
             )
+
+    # ------------------------------------------------------------ off-GPU worker offload
+
+    def _should_route_helper(self, model_id: str) -> bool:
+        pool = self.server.config.worker_pool
+        return pool is not None and pool.has_helper(model_id)
+
+    def _handle_embeddings(self, body: dict[str, Any], *, request_id: str) -> None:
+        pool = self.server.config.worker_pool
+        if pool is None or not pool.embedders:
+            raise WireError(
+                404,
+                "no embedding worker configured (start engine.serve with --embed-worker)",
+                code="embeddings_unavailable",
+            )
+        if "input" not in body:
+            raise WireError(400, "'input' is required for /v1/embeddings", param="input")
+        worker = pool.pick_embedder()
+        if worker is None:
+            raise WireError(
+                503,
+                "all embedding workers are thermally paused",
+                error_type="overloaded_error",
+                code="worker_thermal_paused",
+            )
+        try:
+            status, payload = worker.post_json("/v1/embeddings", body)
+        except Exception as err:
+            raise WireError(
+                503,
+                f"embedding worker '{worker.name}' failed: {err}",
+                error_type="overloaded_error",
+                code="worker_unavailable",
+            ) from err
+        self._send_json(status, payload, request_id=request_id)
+
+    def _handle_helper_generation(
+        self,
+        req: CanonicalRequest,
+        *,
+        request_id: str,
+    ) -> None:
+        """Route a helper-model request to an off-GPU worker, bypassing SingleGpuScheduler."""
+        pool = self.server.config.worker_pool
+        assert pool is not None
+        worker = pool.pick_helper(req.model)
+        if worker is None:
+            raise WireError(
+                503,
+                f"helper worker '{req.model}' is thermally paused",
+                error_type="overloaded_error",
+                code="worker_thermal_paused",
+            )
+
+        upstream_body: dict[str, Any] = {
+            "model": req.model,
+            "messages": req.messages,
+            "temperature": req.temperature,
+            "stream": False,
+        }
+        if req.max_tokens is not None:
+            upstream_body["max_tokens"] = min(req.max_tokens, self.server.config.max_tokens)
+        else:
+            upstream_body["max_tokens"] = self.server.config.default_max_tokens
+        if req.top_p is not None:
+            upstream_body["top_p"] = req.top_p
+        if req.top_k is not None:
+            upstream_body["top_k"] = req.top_k
+        if req.seed is not None:
+            upstream_body["seed"] = req.seed
+        if req.stop:
+            upstream_body["stop"] = req.stop
+
+        try:
+            status, upstream = worker.post_json("/v1/chat/completions", upstream_body)
+        except Exception as err:
+            raise WireError(
+                503,
+                f"helper worker '{worker.name}' failed: {err}",
+                error_type="overloaded_error",
+                code="worker_unavailable",
+            ) from err
+        if status >= 400:
+            self._send_json(status, upstream, request_id=request_id)
+            return
+
+        choices = upstream.get("choices") or [{}]
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        text = str(msg.get("content") or "")
+        finish = str(first.get("finish_reason") or "stop")
+        usage = upstream.get("usage") if isinstance(upstream.get("usage"), dict) else {}
+        in_toks = int(usage.get("prompt_tokens") or 0)
+        out_toks = int(usage.get("completion_tokens") or 0)
+
+        id_prefix = "toolu_" if req.api == "messages" else "call_"
+        parse_tools = bool(req.tools) and req.tool_choice != "none" and not (
+            isinstance(req.tool_choice, dict) and req.tool_choice.get("type") == "none"
+        )
+        parsed = parse_model_output(
+            text,
+            tools=req.tools,
+            parse_tools=parse_tools,
+            starts_in_think=False,
+            id_prefix=id_prefix,
+        )
+
+        if not req.stream:
+            if req.api == "chat_completions":
+                payload = build_chat_completions_response(
+                    model=req.model,
+                    parsed=parsed,
+                    prompt_tokens=in_toks,
+                    completion_tokens=out_toks,
+                    gen_finish_reason=finish,
+                )
+            elif req.api == "responses":
+                payload = build_responses_response(
+                    req=req,
+                    parsed=parsed,
+                    prompt_tokens=in_toks,
+                    completion_tokens=out_toks,
+                    gen_finish_reason=finish,
+                )
+            else:
+                payload = build_anthropic_messages_response(
+                    model=req.model,
+                    parsed=parsed,
+                    prompt_tokens=in_toks,
+                    completion_tokens=out_toks,
+                    gen_finish_reason=finish,
+                    stop_sequence=None,
+                )
+            self._send_json(200, payload, request_id=request_id)
+            return
+
+        # Streaming SSE delivery of off-GPU helper response
+        chunked = self._start_sse(request_id=request_id)
+        parser = StreamParser(
+            tools=req.tools,
+            parse_tools=parse_tools,
+            starts_in_think=False,
+            id_prefix=id_prefix,
+        )
+        emitter: ChatCompletionsStream | ResponsesStream | AnthropicMessagesStream
+        if req.api == "chat_completions":
+            emitter = ChatCompletionsStream(model=req.model, include_usage=req.include_usage)
+        elif req.api == "responses":
+            emitter = ResponsesStream(req=req)
+        else:
+            emitter = AnthropicMessagesStream(model=req.model, prompt_tokens=in_toks)
+
+        for frame in emitter.start():
+            self._write_sse_frame(frame, chunked=chunked)
+        for ev in parser.feed(text):
+            for frame in emitter.on_event(ev):
+                self._write_sse_frame(frame, chunked=chunked)
+        for ev in parser.finish():
+            for frame in emitter.on_event(ev):
+                self._write_sse_frame(frame, chunked=chunked)
+        if isinstance(emitter, ChatCompletionsStream):
+            end_frames = emitter.finish(
+                prompt_tokens=in_toks, completion_tokens=out_toks, gen_finish_reason=finish
+            )
+        elif isinstance(emitter, ResponsesStream):
+            end_frames, _ = emitter.finish(
+                prompt_tokens=in_toks, completion_tokens=out_toks, gen_finish_reason=finish
+            )
+        else:
+            end_frames = emitter.finish(
+                completion_tokens=out_toks, gen_finish_reason=finish, stop_sequence=None
+            )
+        for frame in end_frames:
+            self._write_sse_frame(frame, chunked=chunked)
+        self._end_sse(chunked=chunked)
 
     # ------------------------------------------------------------ generation core
 
@@ -954,6 +1173,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Native MTP speculative draft tokens for greedy non-stop requests (default: 0)",
     )
+    p.add_argument(
+        "--draft-worker",
+        default=None,
+        help="External pixel-draft-server endpoint host:port[@adb_serial] for speculative decode",
+    )
+    p.add_argument(
+        "--draft-tokens",
+        type=int,
+        default=4,
+        help="Draft tokens per round when --draft-worker is set (default: 4)",
+    )
+    p.add_argument(
+        "--helper-worker",
+        action="append",
+        default=[],
+        help="Off-GPU helper worker name=http://host:port[@adb_serial] (repeatable)",
+    )
+    p.add_argument(
+        "--embed-worker",
+        action="append",
+        default=[],
+        help="Off-GPU /v1/embeddings worker http://host:port[@adb_serial] (repeatable)",
+    )
+    p.add_argument(
+        "--pixel-thermal-limit",
+        type=float,
+        default=DEFAULT_MAX_BATTERY_TEMP_C,
+        help="Battery temperature ceiling (C) above which phone workers pause (default: 45.0)",
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
     return p
 
@@ -974,7 +1222,58 @@ def main(argv: list[str] | None = None) -> int:
         dtype=args.dtype,
         quant=args.quant,
     )
-    backend = EngineBackend(eng, mtp_draft_tokens=args.mtp_draft_tokens)
+
+    draft_client: DraftWorkerClient | None = None
+    if args.draft_worker:
+        ep, serial = parse_endpoint_with_serial(args.draft_worker)
+        draft_client = DraftWorkerClient.from_endpoint(
+            ep,
+            adb_serial=serial,
+            max_battery_temp_c=args.pixel_thermal_limit,
+        )
+
+    helper_endpoints: list[HttpWorkerEndpoint] = []
+    for raw in args.helper_worker:
+        name, url, serial = parse_helper_spec(raw)
+        helper_endpoints.append(
+            HttpWorkerEndpoint(
+                name=name,
+                base_url=url,
+                role="helper",
+                adb_serial=serial,
+                max_battery_temp_c=args.pixel_thermal_limit,
+            )
+        )
+
+    embed_endpoints: list[HttpWorkerEndpoint] = []
+    for idx, raw in enumerate(args.embed_worker):
+        url, serial = parse_endpoint_with_serial(raw)
+        embed_endpoints.append(
+            HttpWorkerEndpoint(
+                name=f"embed-{idx}",
+                base_url=url,
+                role="embed",
+                adb_serial=serial,
+                max_battery_temp_c=args.pixel_thermal_limit,
+            )
+        )
+
+    worker_pool = (
+        WorkerPool(
+            helpers=helper_endpoints,
+            embedders=embed_endpoints,
+            draft_worker=draft_client,
+        )
+        if (draft_client is not None or helper_endpoints or embed_endpoints)
+        else None
+    )
+
+    backend = EngineBackend(
+        eng,
+        mtp_draft_tokens=args.mtp_draft_tokens,
+        draft_worker=draft_client,
+        draft_tokens=args.draft_tokens if draft_client is not None else 0,
+    )
     api_key = args.api_key if args.api_key is not None else os.environ.get("INFER_API_KEY")
     if api_key == "":
         api_key = None
@@ -991,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
         max_queue=args.max_queue,
         enable_thinking=args.enable_thinking,
         quiet=args.quiet,
+        worker_pool=worker_pool,
     )
     server = create_server(backend, cfg)
 
