@@ -1,0 +1,20 @@
+[Unit]
+Description=infer OpenAI/Anthropic-compatible local LLM endpoint
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/eosterloh/infer-endpoint/infer
+ExecStart=/home/eosterloh/infer-endpoint/infer/deploy/launch-infer-serve.sh
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+Environment=INFER_CUDA_GRAPH=1
+StandardOutput=append:/home/eosterloh/infer-endpoint/serve.log
+StandardError=append:/home/eosterloh/infer-endpoint/serve.log
+
+[Install]
+WantedBy=default.target
