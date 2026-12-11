@@ -25,7 +25,11 @@ class DecoderModel:
     def __init__(self, config: ModelConfig, weights: dict[str, torch.Tensor]):
         self.config = config
         self.weights = fuse_split_conv1d(weights)
-        sample = next(iter(self.weights.values()))
+        sample = self.weights.get("embed.weight")
+        if sample is None:
+            sample = next(
+                v for v in self.weights.values() if hasattr(v, "device") and hasattr(v, "dtype")
+            )
         self.device = sample.device
         self.dtype = sample.dtype
         self.layers = config.layers or build_schedule(config)

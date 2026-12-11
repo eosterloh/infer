@@ -100,3 +100,16 @@ def test_generate_temperature_knobs_are_not_swallowed(tmp_path: Path) -> None:
     assert greedy == eng.generate("hi", max_new_tokens=6, apply_chat_template=False)
     assert again == sampled
     assert isinstance(sampled, str)
+
+
+def test_cuda_sampling_with_seed_and_mismatched_generator() -> None:
+    if not torch.cuda.is_available():
+        return
+    logits = torch.linspace(-2, 2, 64, device="cuda")
+    params = SamplingParams(temperature=0.8, top_k=16, top_p=0.95)
+    a = select_next_id(logits, params, make_generator(42, device="cuda"))
+    b = select_next_id(logits, params, make_generator(42, device="cuda"))
+    assert a == b
+    # Even a CPU generator passed with CUDA logits must not crash.
+    c = select_next_id(logits, params, make_generator(42, device="cpu"))
+    assert 0 <= c < 64
