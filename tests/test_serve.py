@@ -18,7 +18,7 @@ from engine.config import ModelConfig
 from engine.serve import EngineBackend, ServerConfig, create_server
 from engine.synth import random_engine_weights, write_config, write_hf_folder
 from engine.tokenizer import Tokenizer
-from tests.test_tool_parse import _NEMOTRON_JINJA, _JinjaInnerTokenizer
+from test_tool_parse import _NEMOTRON_JINJA, _JinjaInnerTokenizer
 
 
 class _ScriptedBackend:
@@ -815,11 +815,25 @@ def test_bad_requests_and_cli_parser() -> None:
     from engine.serve import build_parser
 
     args = build_parser().parse_args(
-        ["--model", "/tmp/m", "--host", "0.0.0.0", "--port", "8080", "--max-context", "8192"]
+        [
+            "--model",
+            "/tmp/m",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+            "--max-context",
+            "8192",
+            "--api-key-file",
+            "/tmp/key",
+            "--cuda-graph",
+        ]
     )
     assert args.host == "0.0.0.0"
     assert args.port == 8080
     assert args.max_context == 8192
+    assert args.api_key_file == Path("/tmp/key")
+    assert args.cuda_graph is True
 
     backend = _ScriptedBackend(lambda _p, _c: ["ok"])
     with _RunningServer(backend, _base_config()) as srv:
@@ -831,6 +845,79 @@ def test_bad_requests_and_cli_parser() -> None:
         assert st == 400
         st, _, _ = srv.request("POST", "/v1/messages", {"model": "m", "messages": []})
         assert st == 400
+
+
+def test_resolve_api_key_file_and_precedence(tmp_path: Path) -> None:
+    from engine.serve import resolve_api_key
+
+    key_file = tmp_path / "api_key"
+    key_file.write_text("file-secret-123\n", encoding="utf-8")
+
+    assert resolve_api_key("cli-key", key_file, env={"INFER_API_KEY": "env-key"}) == "cli-key"
+    assert resolve_api_key(None, key_file, env={"INFER_API_KEY": "env-key"}) == "file-secret-123"
+    assert resolve_api_key(None, None, env={"INFER_API_KEY": "env-key", "INFER_API_KEY_FILE": str(key_file)}) == "env-key"
+    assert resolve_api_key(None, None, env={"INFER_API_KEY_FILE": str(key_file)}) == "file-secret-123"
+    assert resolve_api_key(None, None, env={}) is None
+
+    empty_file = tmp_path / "empty_key"
+    empty_file.write_text("   \n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        resolve_api_key(None, empty_file, env={})
+    with pytest.raises(FileNotFoundError):
+        resolve_api_key(None, tmp_path / "missing_key", env={})
+
+
+def test_nemotron_empty_think_leading_newline_before_tool_call() -> None:
+    # Nemotron with enable_thinking=False closes <think></think> in the prompt and
+    # often starts a tool-only turn with "\n<tool_call>...". Content should stay clean.
+    backend = _ScriptedBackend(
+        lambda _p, _c: [
+            "\n",
+            "<tool_call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>\n",
+        ]
+    )
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+        }
+    ]
+    with _RunningServer(backend, _base_config()) as srv:
+        st, _, body = srv.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "nemotron-nano-test",
+                "messages": [{"role": "user", "content": "read README.md"}],
+                "tools": tools,
+            },
+        )
+        assert st == 200
+        resp = json.loads(body)
+        assert resp["choices"][0]["finish_reason"] == "tool_calls"
+        assert resp["choices"][0]["message"]["content"] is None
+        assert resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "read_file"
+
+        # Streaming should not emit a stray "\n" content delta before the tool call.
+        st, _, raw = srv.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "nemotron-nano-test",
+                "messages": [{"role": "user", "content": "read README.md"}],
+                "tools": tools,
+                "stream": True,
+            },
+        )
+        assert st == 200
+        chunks = [json.loads(d) for _, d in _parse_sse(raw)[:-1]]
+        emitted_content = "".join(
+            c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"]
+        )
+        assert emitted_content == ""
 
 
 # ------------------------------ queueing, limits, chunked body, cancellation

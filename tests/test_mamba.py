@@ -273,3 +273,20 @@ def test_mamba_attention_mask_zeros_padding(tmp_path: Path) -> None:
     y_real = mamba2(real, w, 0, cfg, cache=None)
     y_padded = mamba2(padded, w, 0, cfg, cache=None, attention_mask=mask)
     torch.testing.assert_close(y_padded[:, 2:], y_real, atol=1e-5, rtol=1e-5)
+
+
+def test_decoder_model_dtype_prefers_embed_over_fp32_mamba_param(tmp_path: Path) -> None:
+    """DecoderModel.dtype must come from embed.weight, not an FP32 A_log loaded first."""
+    from engine.model import DecoderModel
+
+    cfg = _mamba_cfg(tmp_path)
+    # Simulate shard order where FP32 Mamba state params arrive before embed.weight
+    weights = {
+        "layers.0.mamba.A_log": torch.zeros(cfg.mamba_num_heads, dtype=torch.float32),
+        "embed.weight": torch.zeros(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+    }
+    model = DecoderModel(cfg, weights)
+    assert model.dtype == torch.bfloat16
+    cache = model.make_cache(batch_size=1, device="cpu")
+    assert cache.conv_states[0] is not None
+    assert cache.conv_states[0].dtype == torch.bfloat16

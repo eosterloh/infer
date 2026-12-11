@@ -357,3 +357,17 @@ def test_render_injects_tools_when_template_lacks_tools_support_or_missing() -> 
     assert add_special_byte is True
     assert "<|im_start|>user\nhello<|im_end|>" in prompt_byte
     assert "<tools>" in prompt_byte
+
+
+def test_starts_after_block_strips_nemotron_leading_newline() -> None:
+    # Nemotron with enable_thinking=False closes <think></think> in the prompt, then emits \n<tool_call>.
+    raw_tool = (
+        "\n<tool_call>\n<function=get_cwd>\n</function>\n</tool_call>\n"
+    )
+    parsed = parse_model_output(raw_tool, tools=SAMPLE_TOOLS, starts_after_block=True)
+    assert parsed.text == ""
+    assert [(c.name, c.arguments) for c in parsed.tool_calls] == [("get_cwd", {})]
+
+    # Single leading newline before plain text is stripped, while indentation is preserved.
+    parsed_code = parse_model_output("\n    def foo():\n        return 1", starts_after_block=True)
+    assert parsed_code.text == "    def foo():\n        return 1"

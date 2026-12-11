@@ -701,6 +701,7 @@ class StreamParser:
         tools: list[dict[str, Any]] | None = None,
         parse_tools: bool = True,
         starts_in_think: bool = False,
+        starts_after_block: bool = False,
         id_prefix: str = "call_",
     ) -> None:
         self._param_schemas = tool_param_schemas(tools)
@@ -712,7 +713,7 @@ class StreamParser:
         self._tail_prefix = ""
         self._emitted_text = False
         self._emitted_tool = False
-        self._after_block = starts_in_think
+        self._after_block = bool(starts_in_think or starts_after_block)
         self._pending_ws = ""
 
     def _watched_text_tags(self) -> tuple[str, ...]:
@@ -953,6 +954,7 @@ def parse_model_output(
     tools: list[dict[str, Any]] | None = None,
     parse_tools: bool = True,
     starts_in_think: bool = False,
+    starts_after_block: bool = False,
     id_prefix: str = "call_",
 ) -> ParsedOutput:
     """Parse a complete model completion into text, reasoning, and tool calls."""
@@ -960,6 +962,7 @@ def parse_model_output(
         tools=tools,
         parse_tools=parse_tools,
         starts_in_think=starts_in_think,
+        starts_after_block=starts_after_block,
         id_prefix=id_prefix,
     )
     events = parser.feed(raw_text) + parser.finish()

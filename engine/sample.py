@@ -22,11 +22,11 @@ class SamplingParams:
 
 
 def make_generator(seed: int | None, device: torch.device | str | None = None) -> torch.Generator | None:
-    """CPU generator; torch.multinomial accepts it for CPU and CUDA logits."""
-    del device
+    """Seeded generator matching ``device`` (defaults to CPU)."""
     if seed is None:
         return None
-    gen = torch.Generator(device="cpu")
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    gen = torch.Generator(device=dev)
     gen.manual_seed(int(seed))
     return gen
 
@@ -81,5 +81,7 @@ def select_next_id(
     probs = torch.nan_to_num(probs, nan=0.0)
     if float(probs.sum()) <= 0.0:
         return int(torch.argmax(row).item())
+    if generator is not None and generator.device != probs.device:
+        probs = probs.to(generator.device)
     pick = torch.multinomial(probs, 1, generator=generator)
     return int(pick.item())

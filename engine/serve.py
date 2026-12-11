@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -665,6 +665,7 @@ class InferRequestHandler(BaseHTTPRequestHandler):
         if req.json_schema is not None:
             as_grammar(req.json_schema)
         prompt, prompt_tokens, add_special, opens_think = self._prepare_prompt(req)
+        after_think_close = (not opens_think) and prompt.rstrip(" \t").endswith("</think>")
         max_new = self._effective_max_tokens(req, prompt_tokens)
         client_closed = False
 
@@ -727,6 +728,7 @@ class InferRequestHandler(BaseHTTPRequestHandler):
                     tools=req.tools,
                     parse_tools=parse_tools,
                     starts_in_think=opens_think,
+                    starts_after_block=after_think_close,
                     id_prefix=id_prefix,
                 )
                 in_toks = int(meta.get("prompt_tokens", prompt_tokens))
@@ -781,6 +783,7 @@ class InferRequestHandler(BaseHTTPRequestHandler):
                 tools=req.tools,
                 parse_tools=parse_tools,
                 starts_in_think=opens_think,
+                starts_after_block=after_think_close,
                 id_prefix=id_prefix,
             )
 
@@ -920,6 +923,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional bearer / x-api-key secret (defaults to INFER_API_KEY env var when set)",
     )
     p.add_argument(
+        "--api-key-file",
+        type=Path,
+        default=None,
+        help="Path to file containing the API key (or set INFER_API_KEY_FILE)",
+    )
+    p.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Enable CUDA graph capture for greedy decode steps (sets INFER_CUDA_GRAPH=1)",
+    )
+    p.add_argument(
         "--max-context",
         type=int,
         default=None,
@@ -958,12 +972,55 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_api_key(
+    api_key: str | None = None,
+    api_key_file: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve API key from CLI flag, key file, or environment without logging it."""
+    environ = os.environ if env is None else env
+    if api_key is not None:
+        cleaned = api_key.strip()
+        return cleaned or None
+
+    file_spec = api_key_file if api_key_file is not None else environ.get("INFER_API_KEY_FILE")
+    if api_key_file is not None:
+        path = Path(api_key_file).expanduser()
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            raise ValueError(f"API key file is empty: {path}")
+        return raw
+
+    env_key = environ.get("INFER_API_KEY")
+    if env_key is not None and env_key.strip():
+        return env_key.strip()
+
+    if file_spec:
+        path = Path(file_spec).expanduser()
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            raise ValueError(f"API key file is empty: {path}")
+        return raw
+
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     model_dir: Path = args.model.expanduser().resolve()
     if not model_dir.is_dir():
         print(f"error: model dir not found: {model_dir}", file=sys.stderr)
         return 1
+
+    try:
+        api_key = resolve_api_key(args.api_key, args.api_key_file)
+    except (OSError, ValueError) as exc:
+        print(f"error: failed to load API key: {exc}", file=sys.stderr)
+        return 1
+
+    if args.cuda_graph:
+        os.environ["INFER_CUDA_GRAPH"] = "1"
 
     from engine.agent_api import load_engine
 
@@ -975,9 +1032,6 @@ def main(argv: list[str] | None = None) -> int:
         quant=args.quant,
     )
     backend = EngineBackend(eng, mtp_draft_tokens=args.mtp_draft_tokens)
-    api_key = args.api_key if args.api_key is not None else os.environ.get("INFER_API_KEY")
-    if api_key == "":
-        api_key = None
 
     cfg = ServerConfig(
         host=args.host,
